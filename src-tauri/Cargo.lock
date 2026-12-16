@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "cityshake-player"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "keyring",
  "reqwest 0.12.28",
@@ -549,6 +549,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]

@@ -5,12 +5,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
+use uuid::Uuid;
 
 #[derive(Clone)]
 struct PlayerSession {
     base_url: Url,
     client: Client,
     csrf_token: String,
+    player_id: Option<i64>,
 }
 
 struct AppState {
@@ -50,6 +52,8 @@ struct LoginResponse {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct PlayerInfo {
+    #[serde(default)]
+    id: Option<i64>,
     name: String,
     location: String,
     client: String,
@@ -82,6 +86,33 @@ struct QueueResponse {
 #[serde(rename_all = "camelCase")]
 struct LoginResult {
     player: PlayerInfo,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeClientMetadata {
+    platform: &'static str,
+    app_version: &'static str,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PlayerIssueEvent {
+    id: String,
+    time: String,
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    playback: Option<String>,
+    platform: String,
+    #[serde(rename = "app_version")]
+    app_version: String,
+}
+
+#[derive(Deserialize)]
+struct PlayerIssuesResponse {
+    accepted: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -510,6 +541,7 @@ fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
                 .await
             {
                 Ok(response) if response.status().is_success() => {
+                    let _ = app.emit("player-heartbeat-recovered", ());
                     if let Ok(response) = session.client.get(volume_url.clone()).send().await {
                         if response.status().is_success() {
                             if let Ok(settings) = response.json::<PlayerVolumeSettings>().await {
@@ -527,11 +559,27 @@ fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
                         || response.status().as_u16() == 403
                         || response.status().as_u16() == 409 =>
                 {
+                    let status = response.status().as_u16();
+                    let _ = app.emit(
+                        "player-issue",
+                        serde_json::json!({ "kind": "session", "status": status }),
+                    );
                     let message = response_error(response).await;
                     let _ = app.emit("player-session-error", message);
                     break;
                 }
-                _ => {}
+                Ok(response) => {
+                    let _ = app.emit(
+                        "player-issue",
+                        serde_json::json!({
+                            "kind": "heartbeat",
+                            "status": response.status().as_u16(),
+                        }),
+                    );
+                }
+                Err(_) => {
+                    let _ = app.emit("player-issue", serde_json::json!({ "kind": "offline" }));
+                }
             }
         }
     });
@@ -571,6 +619,9 @@ async fn queue_response(
         if status == 409 {
             return Err(format!("__PLAYER_SESSION_BUSY__:{message}"));
         }
+        if status == 401 || status == 403 {
+            return Err(format!("{message} (HTTP {status})"));
+        }
         return Err(message);
     }
     let mut queue: QueueResponse = response
@@ -601,6 +652,92 @@ async fn native_login(
     password: String,
 ) -> Result<LoginResult, String> {
     authenticate_player(&state, app, base_url, &username, &password, true).await
+}
+
+#[tauri::command]
+fn get_native_client_metadata() -> NativeClientMetadata {
+    NativeClientMetadata {
+        platform: client_platform(),
+        app_version: env!("CARGO_PKG_VERSION"),
+    }
+}
+
+#[tauri::command]
+async fn report_player_issues(
+    state: State<'_, AppState>,
+    player_id: i64,
+    events: Vec<PlayerIssueEvent>,
+) -> Result<Vec<String>, String> {
+    let session = state
+        .session
+        .lock()
+        .map_err(|_| "Не удалось получить сессию.".to_string())?
+        .clone()
+        .ok_or("Войдите в аккаунт устройства.")?;
+    if session.player_id != Some(player_id) {
+        return Err("Сессия принадлежит другому плееру.".into());
+    }
+    if !(1..=25).contains(&events.len()) {
+        return Err("Некорректное количество событий.".into());
+    }
+    for event in &events {
+        if Uuid::parse_str(&event.id).is_err()
+            || event
+                .playback
+                .as_ref()
+                .is_some_and(|id| Uuid::parse_str(id).is_err())
+            || !matches!(
+                event.kind.as_str(),
+                "offline"
+                    | "heartbeat"
+                    | "start"
+                    | "complete"
+                    | "download"
+                    | "play"
+                    | "buffer"
+                    | "empty"
+                    | "session"
+                    | "blocked"
+            )
+            || event
+                .status
+                .is_some_and(|status| !(400..=599).contains(&status))
+            || !matches!(event.platform.as_str(), "android" | "macos" | "windows")
+            || event.app_version.is_empty()
+            || event.app_version.len() > 64
+        {
+            return Err("Некорректное событие плеера.".into());
+        }
+    }
+
+    let body = serde_json::to_vec(&serde_json::json!({
+        "player": player_id,
+        "events": events,
+    }))
+    .map_err(|error| error.to_string())?;
+    if body.len() > 16_384 {
+        return Err("Слишком большой пакет событий.".into());
+    }
+
+    let url = service_endpoint(&session.base_url, "api/player/issues/")?;
+    let response = session
+        .client
+        .post(url)
+        .header("X-CSRFToken", &session.csrf_token)
+        .header("Origin", session.base_url.origin().ascii_serialization())
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| format!("Не удалось связаться с сервисом: {error}"))?;
+    if !response.status().is_success() {
+        return Err(response_error(response).await);
+    }
+    let response: PlayerIssuesResponse = response
+        .json()
+        .await
+        .map_err(|error| format!("Некорректный ответ сервиса: {error}"))?;
+    Ok(response.accepted)
 }
 
 #[tauri::command]
@@ -699,6 +836,7 @@ async fn authenticate_player(
         base_url,
         client,
         csrf_token: login.csrf_token,
+        player_id: login.player.id,
     };
     if let Ok(mut slot) = state.session.lock() {
         *slot = Some(session);
@@ -723,6 +861,13 @@ fn client_platform() -> &'static str {
     return "linux";
     #[allow(unreachable_code)]
     "app"
+}
+
+fn emit_player_issue(app: &AppHandle, kind: &str, status: Option<u16>, playback: Option<&str>) {
+    let _ = app.emit(
+        "player-issue",
+        serde_json::json!({ "kind": kind, "status": status, "playback": playback }),
+    );
 }
 
 async fn request_player_volume(
@@ -918,6 +1063,7 @@ async fn desktop_play(
     audio_url: String,
     volume: f32,
     duration: u32,
+    playback_id: String,
 ) -> Result<(), String> {
     let session = state
         .session
@@ -925,24 +1071,44 @@ async fn desktop_play(
         .map_err(|_| "Не удалось получить сессию.".to_string())?
         .clone()
         .ok_or("Войдите в аккаунт устройства.")?;
-    let audio_url =
-        Url::parse(&audio_url).map_err(|_| "Некорректная ссылка на аудио.".to_string())?;
+    let audio_url = match Url::parse(&audio_url) {
+        Ok(url) => url,
+        Err(_) => {
+            emit_player_issue(&app, "download", None, Some(&playback_id));
+            return Err("Некорректная ссылка на аудио.".into());
+        }
+    };
     if audio_url.scheme() != "https" && audio_url.scheme() != "http" {
+        emit_player_issue(&app, "download", None, Some(&playback_id));
         return Err("Ссылка на аудио должна использовать HTTP или HTTPS.".into());
     }
-    let response = session
-        .client
-        .get(audio_url)
-        .send()
-        .await
-        .map_err(|error| format!("Не удалось загрузить трек: {error}"))?;
+    let response = match session.client.get(audio_url).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            emit_player_issue(&app, "offline", None, Some(&playback_id));
+            return Err(format!("Не удалось загрузить трек: {error}"));
+        }
+    };
     if !response.status().is_success() {
+        emit_player_issue(
+            &app,
+            "download",
+            Some(response.status().as_u16()),
+            Some(&playback_id),
+        );
         return Err(response_error(response).await);
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("Не удалось загрузить аудио: {error}"))?;
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            emit_player_issue(&app, "offline", None, Some(&playback_id));
+            return Err(format!("Не удалось загрузить аудио: {error}"));
+        }
+    };
+    if bytes.is_empty() {
+        emit_player_issue(&app, "download", None, Some(&playback_id));
+        return Err("Сервис вернул пустой аудиофайл.".into());
+    }
     let cache_dir = app
         .path()
         .app_cache_dir()
@@ -954,14 +1120,15 @@ async fn desktop_play(
         .as_nanos();
     let path = cache_dir.join(format!("cityshake-{stamp}.mp3"));
     std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
-    state
-        .audio_commands
-        .send(AudioCommand::Play {
-            path,
-            volume: volume.clamp(0.0, 1.0),
-            fallback_duration: Duration::from_secs(duration as u64),
-        })
-        .map_err(|error| error.to_string())
+    if let Err(error) = state.audio_commands.send(AudioCommand::Play {
+        path,
+        volume: volume.clamp(0.0, 1.0),
+        fallback_duration: Duration::from_secs(duration as u64),
+    }) {
+        emit_player_issue(&app, "play", None, Some(&playback_id));
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -969,6 +1136,7 @@ async fn cache_audio_track(
     state: State<'_, AppState>,
     app: AppHandle,
     audio_url: String,
+    playback_id: String,
 ) -> Result<String, String> {
     let session = state
         .session
@@ -976,27 +1144,44 @@ async fn cache_audio_track(
         .map_err(|_| "Не удалось получить сессию.".to_string())?
         .clone()
         .ok_or("Войдите в аккаунт устройства.")?;
-    let audio_url =
-        Url::parse(&audio_url).map_err(|_| "Некорректная ссылка на аудио.".to_string())?;
+    let audio_url = match Url::parse(&audio_url) {
+        Ok(url) => url,
+        Err(_) => {
+            emit_player_issue(&app, "download", None, Some(&playback_id));
+            return Err("Некорректная ссылка на аудио.".into());
+        }
+    };
     if audio_url.origin() != session.base_url.origin()
         || (audio_url.scheme() != "https" && audio_url.scheme() != "http")
     {
+        emit_player_issue(&app, "download", None, Some(&playback_id));
         return Err("Ссылка на аудио не относится к сервису Cityshake.".into());
     }
-    let response = session
-        .client
-        .get(audio_url)
-        .send()
-        .await
-        .map_err(|error| format!("Не удалось загрузить трек: {error}"))?;
+    let response = match session.client.get(audio_url).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            emit_player_issue(&app, "offline", None, Some(&playback_id));
+            return Err(format!("Не удалось загрузить трек: {error}"));
+        }
+    };
     if !response.status().is_success() {
+        emit_player_issue(
+            &app,
+            "download",
+            Some(response.status().as_u16()),
+            Some(&playback_id),
+        );
         return Err(response_error(response).await);
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("Не удалось загрузить аудио: {error}"))?;
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            emit_player_issue(&app, "offline", None, Some(&playback_id));
+            return Err(format!("Не удалось загрузить аудио: {error}"));
+        }
+    };
     if bytes.is_empty() {
+        emit_player_issue(&app, "download", None, Some(&playback_id));
         return Err("Сервис вернул пустой аудиофайл.".into());
     }
     let cache_dir = app
@@ -1094,6 +1279,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             native_login,
+            get_native_client_metadata,
+            report_player_issues,
             restore_login,
             clear_saved_credentials,
             native_logout,

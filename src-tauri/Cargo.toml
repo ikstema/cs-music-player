@@ -1,6 +1,6 @@
 [package]
 name = "cityshake-player"
-version = "0.1.16"
+version = "0.1.17"
 description = "Cityshake Media player client"
 authors = ["Cityshake Media"]
 edition = "2021"
@@ -21,6 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["time"] }
 url = "2"
+uuid = "1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rodio = "0.22.2"
