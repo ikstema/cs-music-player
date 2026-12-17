@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 struct PlayerSession {
+    generation: Arc<()>,
     base_url: Url,
     client: Client,
     csrf_token: String,
@@ -619,10 +620,7 @@ async fn queue_response(
         if status == 409 {
             return Err(format!("__PLAYER_SESSION_BUSY__:{message}"));
         }
-        if status == 401 || status == 403 {
-            return Err(format!("{message} (HTTP {status})"));
-        }
-        return Err(message);
+        return Err(format!("{message} (HTTP {status})"));
     }
     let mut queue: QueueResponse = response
         .json()
@@ -798,6 +796,7 @@ async fn authenticate_player(
     let base_url = normalized_service_url(&base_url)?;
     let jar = Arc::new(Jar::default());
     let client = Client::builder()
+        .timeout(Duration::from_secs(15))
         .cookie_provider(jar)
         .user_agent(format!("CityshakePlayer/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -820,7 +819,9 @@ async fn authenticate_player(
         .await
         .map_err(|error| format!("Не удалось связаться с сервисом: {error}"))?;
     if !response.status().is_success() {
-        return Err(response_error(response).await);
+        let status = response.status().as_u16();
+        let message = response_error(response).await;
+        return Err(format!("{message} (HTTP {status})"));
     }
     let login: LoginResponse = response
         .json()
@@ -833,6 +834,7 @@ async fn authenticate_player(
     }
 
     let session = PlayerSession {
+        generation: Arc::new(()),
         base_url,
         client,
         csrf_token: login.csrf_token,
@@ -990,12 +992,12 @@ fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> 
 
 #[tauri::command]
 async fn native_logout(state: State<'_, AppState>) -> Result<(), String> {
-    stop_heartbeat(&state);
     let session = state
         .session
         .lock()
         .map_err(|_| "Не удалось получить сессию.".to_string())?
         .take();
+    stop_heartbeat(&state);
     if let Some(session) = session {
         let url = service_endpoint(&session.base_url, "api/player/native/logout/")?;
         let _ = session
@@ -1010,6 +1012,24 @@ async fn native_logout(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+// Keep logout from racing the final side effect of a slow request.
+fn active_session_guard<'a>(
+    state: &'a AppState,
+    session: &PlayerSession,
+) -> Result<std::sync::MutexGuard<'a, Option<PlayerSession>>, String> {
+    let guard = state
+        .session
+        .lock()
+        .map_err(|_| "Не удалось получить сессию.".to_string())?;
+    if !guard
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(&active.generation, &session.generation))
+    {
+        return Err("Сессия завершена.".into());
+    }
+    Ok(guard)
+}
+
 #[tauri::command]
 async fn start_playback(
     state: State<'_, AppState>,
@@ -1022,6 +1042,7 @@ async fn start_playback(
         .clone()
         .ok_or("Войдите в аккаунт устройства.")?;
     let result = queue_response(&session, "api/player/start/", None).await?;
+    let _guard = active_session_guard(&state, &session)?;
     if result.item.is_some() {
         start_heartbeat(&state, session, app);
     } else {
@@ -1048,6 +1069,7 @@ async fn complete_current(
         Some(serde_json::json!({ "event": event_id })),
     )
     .await?;
+    let _guard = active_session_guard(&state, &session)?;
     if result.item.is_some() {
         start_heartbeat(&state, session, app);
     } else {
@@ -1082,7 +1104,13 @@ async fn desktop_play(
         emit_player_issue(&app, "download", None, Some(&playback_id));
         return Err("Ссылка на аудио должна использовать HTTP или HTTPS.".into());
     }
-    let response = match session.client.get(audio_url).send().await {
+    let response = match session
+        .client
+        .get(audio_url)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+    {
         Ok(response) => response,
         Err(error) => {
             emit_player_issue(&app, "offline", None, Some(&playback_id));
@@ -1096,7 +1124,11 @@ async fn desktop_play(
             Some(response.status().as_u16()),
             Some(&playback_id),
         );
-        return Err(response_error(response).await);
+        let status = response.status().as_u16();
+        return Err(format!(
+            "{} (HTTP {status})",
+            response_error(response).await
+        ));
     }
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,
@@ -1118,6 +1150,7 @@ async fn desktop_play(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
         .as_nanos();
+    let _guard = active_session_guard(&state, &session)?;
     let path = cache_dir.join(format!("cityshake-{stamp}.mp3"));
     std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
     if let Err(error) = state.audio_commands.send(AudioCommand::Play {
@@ -1157,7 +1190,13 @@ async fn cache_audio_track(
         emit_player_issue(&app, "download", None, Some(&playback_id));
         return Err("Ссылка на аудио не относится к сервису Cityshake.".into());
     }
-    let response = match session.client.get(audio_url).send().await {
+    let response = match session
+        .client
+        .get(audio_url)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+    {
         Ok(response) => response,
         Err(error) => {
             emit_player_issue(&app, "offline", None, Some(&playback_id));
@@ -1171,7 +1210,11 @@ async fn cache_audio_track(
             Some(response.status().as_u16()),
             Some(&playback_id),
         );
-        return Err(response_error(response).await);
+        let status = response.status().as_u16();
+        return Err(format!(
+            "{} (HTTP {status})",
+            response_error(response).await
+        ));
     }
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,

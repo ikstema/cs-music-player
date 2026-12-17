@@ -1,3 +1,4 @@
+import { extractHttpStatus, isTransient, withRecovery } from './recovery.js'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
@@ -74,7 +75,9 @@ let pendingAndroidUpdate = null
 let checkingForUpdates = false
 let playbackRetryTimer = null
 let playbackRetryAttempt = 0
+let restoreRetryTimer = null
 let isLoggingOut = false
+let playbackController = new AbortController()
 let volumeSyncTimer = null
 
 const state = {
@@ -446,6 +449,8 @@ function dismissAutostartPrompt() {
 }
 
 async function restoreSavedAccount() {
+  clearTimeout(restoreRetryTimer)
+  if (isLoggingOut || state.player) return
   loginForm.hidden = true
   restoreActions.hidden = true
   loginCopy.textContent = 'Проверяем сохранённый вход…'
@@ -473,7 +478,12 @@ async function restoreSavedAccount() {
 
     await enterPlayer(result)
   } catch (error) {
-    showRestoreError(error)
+    if (!state.player && isTransient(error)) {
+      showRestoreError('Нет связи с сервисом. Повторим подключение через 15 с.')
+      restoreRetryTimer = window.setTimeout(restoreSavedAccount, 15_000)
+    } else {
+      showRestoreError(error)
+    }
   }
 }
 
@@ -492,6 +502,7 @@ function showRestoreError(error) {
 
 async function enterPlayer(result) {
   const identity = normalizePlayerIdentity(result.player)
+  playbackController = new AbortController()
   state.player = { ...result.player, ...identity }
   state.volumeRevision = null
   persistInitialVolumeLevels()
@@ -582,6 +593,7 @@ async function startOrRetry() {
   clearPlaybackRetry()
   playerError.textContent = ''
   setPlayBusy(true, 'Подготавливаем эфир…')
+  const { signal } = playbackController
   let startRequestStarted = false
   let startRequestCompleted = false
   try {
@@ -590,7 +602,7 @@ async function startOrRetry() {
       state.nativeReady = true
     }
     startRequestStarted = true
-    const result = await invoke('start_playback')
+    const result = await withRecovery(() => invoke('start_playback'), signal, retryNotice('start'))
     startRequestCompleted = true
     issueReporter.recover('start', 'offline')
     if (!result.item) {
@@ -607,8 +619,10 @@ async function startOrRetry() {
     }
     issueReporter.recover('empty')
     clearPlaybackRetry(true)
-    await playItem(result.item)
+    await playWithRecovery(result.item, signal)
   } catch (error) {
+    if (signal.aborted) return
+    setTrack(null)
     if (isPlayerSessionBusy(error)) schedulePlaybackRetry()
     else {
       if (startRequestStarted && !startRequestCompleted) reportPlayerFailure('start', error)
@@ -616,7 +630,7 @@ async function startOrRetry() {
       showError(error)
     }
   } finally {
-    setPlayBusy(false)
+    if (!signal.aborted) setPlayBusy(false)
   }
 }
 
@@ -647,7 +661,21 @@ function schedulePlaybackRetry() {
   }, delayMs)
 }
 
-async function playItem(item) {
+function retryNotice(kind, id) {
+  return (error, delay) => {
+    if (kind !== 'download') reportPlayerFailure(kind, error, id)
+    setPlaybackState(false)
+    setPlayBusy(true, 'Восстанавливаем эфир…')
+    playerError.textContent = `Нет связи с сервисом. Повтор через ${delay / 1000} с.`
+  }
+}
+
+async function playWithRecovery(item, signal) {
+  await withRecovery(() => playItem(item, signal), signal, retryNotice('download', item.id))
+  playerError.textContent = ''
+}
+
+async function playItem(item, signal) {
   state.currentItem = item
   state.elapsedBase = 0
   state.startedAt = null
@@ -667,6 +695,7 @@ async function playItem(item) {
         playbackId: item.id,
       })
       try {
+        signal.throwIfAborted()
         await setSource({
           src: cachedAudioUrl,
           id: Date.now(),
@@ -674,7 +703,9 @@ async function playItem(item) {
           artist: item.artist || 'Cityshake Media',
           artworkUrl: item.coverUrl || undefined,
         })
+        signal.throwIfAborted()
         await invoke('plugin:native-audio|set_volume', { volume })
+        signal.throwIfAborted()
         await playNative()
       } catch (error) {
         reportPlayerFailure('play', error, item.id)
@@ -688,6 +719,7 @@ async function playItem(item) {
         playbackId: item.id,
       })
     }
+    signal.throwIfAborted()
     state.startedAt = Date.now()
     issueReporter.recover('buffer', 'download', 'play', 'offline')
     setPlaybackState(true)
@@ -697,27 +729,46 @@ async function playItem(item) {
 }
 
 async function handleTrackEnded() {
-  if (!state.currentItem || state.isCompleting) return
+  if (!state.currentItem || state.isCompleting || isLoggingOut) return
+  const { signal } = playbackController
   state.isCompleting = true
   const finishedItem = state.currentItem
   state.elapsedBase = elapsedSeconds()
   state.startedAt = null
+  setPlaybackState(false)
+  setPlayBusy(true, 'Подготавливаем следующий трек…')
+  let completed = false
   try {
-    const result = await invoke('complete_current', { eventId: finishedItem.id })
+    const result = await withRecovery(
+      () => invoke('complete_current', { eventId: finishedItem.id }),
+      signal, retryNotice('complete', finishedItem.id),
+    )
+    completed = true
+    playerError.textContent = ''
     issueReporter.recover('complete', 'offline')
     addHistoryItem(finishedItem)
     if (result.item) {
-      await playItem(result.item)
+      await playWithRecovery(result.item, signal)
     } else {
       setTrack(null)
       setPlaybackState(false)
       showError(result.message || 'Плейлист закончился.')
     }
   } catch (error) {
-    reportPlayerFailure('complete', error, finishedItem.id)
+    if (signal.aborted) return
+    setTrack(null)
+    if (isPlayerSessionBusy(error)) {
+      reportPlayerIssue('session', { status: 409, playback: finishedItem.id })
+      showError('Сессия воспроизведения завершена. Запустите эфир снова.')
+      return
+    }
+    if (!completed) reportPlayerFailure('complete', error, finishedItem.id)
     showError(error)
   } finally {
-    state.isCompleting = false
+    if (!signal.aborted) {
+      state.isCompleting = false
+      setPlayBusy(false)
+    }
   }
 }
 
@@ -765,6 +816,10 @@ async function logout() {
     return
   }
 
+  clearTimeout(restoreRetryTimer)
+  playbackController.abort()
+  state.isCompleting = false
+  setPlayBusy(false)
   stopIssueReporting()
   try {
     if (isAndroid && state.nativeReady) {
@@ -911,12 +966,6 @@ function isNetworkFailure(error) {
   if (navigator.onLine === false || error?.name === 'TypeError') return true
   return /failed to fetch|failed to send request|error sending request|network|connection|connect|dns|resolve|unreachable|no route to host|timed?\s*out|offline/i
     .test(errorText(error))
-}
-
-function extractHttpStatus(error) {
-  const match = errorText(error).match(/HTTP\s+([45]\d\d)|\(([45]\d\d)\)/i)
-  const status = Number(match?.[1] || match?.[2])
-  return Number.isInteger(status) ? status : undefined
 }
 
 function updateVolume(type, rawValue) {
