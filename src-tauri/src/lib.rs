@@ -514,9 +514,13 @@ fn stop_heartbeat(state: &AppState) {
 }
 
 fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
-    stop_heartbeat(state);
+    // Track transitions share the session timer, even for short ads.
     let stop = Arc::new(AtomicBool::new(false));
-    if let Ok(mut slot) = state.heartbeat_stop.lock() {
+    {
+        let Ok(mut slot) = state.heartbeat_stop.lock() else { return };
+        if slot.as_ref().is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
+            return;
+        }
         *slot = Some(stop.clone());
     }
     let volume_revision = state.volume_revision.clone();
@@ -528,8 +532,11 @@ fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
         let Ok(volume_url) = service_endpoint(&session.base_url, "api/player/volume/") else {
             return;
         };
+        let period = Duration::from_secs(30);
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::time::sleep(Duration::from_secs(20)).await;
+            ticks.tick().await;
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -560,6 +567,7 @@ fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
                         || response.status().as_u16() == 403
                         || response.status().as_u16() == 409 =>
                 {
+                    stop.store(true, Ordering::Relaxed);
                     let status = response.status().as_u16();
                     let _ = app.emit(
                         "player-issue",
