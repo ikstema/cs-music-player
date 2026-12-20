@@ -1,4 +1,4 @@
-use reqwest::cookie::Jar;
+use reqwest::cookie::{CookieStore, Jar};
 use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,8 +12,10 @@ struct PlayerSession {
     generation: Arc<()>,
     base_url: Url,
     client: Client,
+    cookie_jar: Arc<Jar>,
     csrf_token: String,
     player_id: Option<i64>,
+    player_info: PlayerInfo,
 }
 
 struct AppState {
@@ -21,6 +23,24 @@ struct AppState {
     heartbeat_stop: Mutex<Option<Arc<AtomicBool>>>,
     volume_revision: Arc<AtomicU64>,
     audio_commands: mpsc::Sender<AudioCommand>,
+    preloaded_audio: Mutex<Option<PreloadedAudio>>,
+    preload_revision: AtomicU64,
+}
+
+struct PreloadedAudio {
+    source_event_id: String,
+    track_id: i64,
+    generation: Arc<()>,
+    path: std::path::PathBuf,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativePlaybackContext {
+    base_url: String,
+    cookie: String,
+    csrf_token: String,
+    app_version: &'static str,
 }
 
 enum AudioCommand {
@@ -200,6 +220,8 @@ impl AppState {
             heartbeat_stop: Mutex::new(None),
             volume_revision: Arc::new(AtomicU64::new(u64::MAX)),
             audio_commands,
+            preloaded_audio: Mutex::new(None),
+            preload_revision: AtomicU64::new(0),
         }
     }
 }
@@ -535,6 +557,7 @@ fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
         let period = Duration::from_secs(30);
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut session_conflict_reported = false;
         loop {
             ticks.tick().await;
             if stop.load(Ordering::Relaxed) {
@@ -549,6 +572,7 @@ fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
                 .await
             {
                 Ok(response) if response.status().is_success() => {
+                    session_conflict_reported = false;
                     let _ = app.emit("player-heartbeat-recovered", ());
                     if let Ok(response) = session.client.get(volume_url.clone()).send().await {
                         if response.status().is_success() {
@@ -562,11 +586,22 @@ fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
                         }
                     }
                 }
-                Ok(response)
-                    if response.status().as_u16() == 401
-                        || response.status().as_u16() == 403
-                        || response.status().as_u16() == 409 =>
-                {
+                Ok(response) if response.status().as_u16() == 409 => {
+                    if !session_conflict_reported {
+                        session_conflict_reported = true;
+                        let status = response.status().as_u16();
+                        let _ = app.emit(
+                            "player-issue",
+                            serde_json::json!({ "kind": "session", "status": status }),
+                        );
+                        let message = response_error(response).await;
+                        let _ = app.emit(
+                            "player-session-error",
+                            serde_json::json!({ "status": status, "message": message }),
+                        );
+                    }
+                }
+                Ok(response) if response.status().as_u16() == 401 || response.status().as_u16() == 403 => {
                     stop.store(true, Ordering::Relaxed);
                     let status = response.status().as_u16();
                     let _ = app.emit(
@@ -574,7 +609,10 @@ fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
                         serde_json::json!({ "kind": "session", "status": status }),
                     );
                     let message = response_error(response).await;
-                    let _ = app.emit("player-session-error", message);
+                    let _ = app.emit(
+                        "player-session-error",
+                        serde_json::json!({ "status": status, "message": message }),
+                    );
                     break;
                 }
                 Ok(response) => {
@@ -751,7 +789,21 @@ async fn restore_login(
     state: State<'_, AppState>,
     app: AppHandle,
     base_url: String,
+    force: Option<bool>,
 ) -> Result<Option<LoginResult>, String> {
+    if !force.unwrap_or(false) {
+        if let Some(session) = state
+            .session
+            .lock()
+            .map_err(|_| "Не удалось получить сессию.".to_string())?
+            .clone()
+        {
+            return Ok(Some(LoginResult {
+                player: session.player_info,
+            }));
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let Some(credentials) = load_credentials()? else {
@@ -805,7 +857,7 @@ async fn authenticate_player(
     let jar = Arc::new(Jar::default());
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
-        .cookie_provider(jar)
+        .cookie_provider(jar.clone())
         .user_agent(format!("CityshakePlayer/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| error.to_string())?;
@@ -845,9 +897,12 @@ async fn authenticate_player(
         generation: Arc::new(()),
         base_url,
         client,
+        cookie_jar: jar,
         csrf_token: login.csrf_token,
         player_id: login.player.id,
+        player_info: login.player.clone(),
     };
+    clear_preloaded_audio(state);
     if let Ok(mut slot) = state.session.lock() {
         *slot = Some(session);
     }
@@ -920,6 +975,31 @@ async fn get_player_volume(state: State<'_, AppState>) -> Result<PlayerVolumeSet
         .volume_revision
         .store(settings.volume_revision, Ordering::Relaxed);
     Ok(settings)
+}
+
+#[tauri::command]
+fn get_native_playback_context(
+    state: State<'_, AppState>,
+) -> Result<NativePlaybackContext, String> {
+    let session = state
+        .session
+        .lock()
+        .map_err(|_| "Не удалось получить сессию.".to_string())?
+        .clone()
+        .ok_or("Войдите в аккаунт устройства.")?;
+    let cookie = session
+        .cookie_jar
+        .cookies(&session.base_url)
+        .ok_or("Сервис не создал cookie сессии.")?
+        .to_str()
+        .map_err(|_| "Некорректный cookie сессии.")?
+        .to_string();
+    Ok(NativePlaybackContext {
+        base_url: session.base_url.as_str().to_string(),
+        cookie,
+        csrf_token: session.csrf_token,
+        app_version: env!("CARGO_PKG_VERSION"),
+    })
 }
 
 #[tauri::command]
@@ -1006,6 +1086,7 @@ async fn native_logout(state: State<'_, AppState>) -> Result<(), String> {
         .map_err(|_| "Не удалось получить сессию.".to_string())?
         .take();
     stop_heartbeat(&state);
+    clear_preloaded_audio(&state);
     if let Some(session) = session {
         let url = service_endpoint(&session.base_url, "api/player/native/logout/")?;
         let _ = session
@@ -1036,6 +1117,18 @@ fn active_session_guard<'a>(
         return Err("Сессия завершена.".into());
     }
     Ok(guard)
+}
+
+fn clear_preloaded_audio(state: &AppState) {
+    state.preload_revision.fetch_add(1, Ordering::Relaxed);
+    let path = state
+        .preloaded_audio
+        .lock()
+        .ok()
+        .and_then(|mut preloaded| preloaded.take().map(|track| track.path));
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[tauri::command]
@@ -1087,6 +1180,201 @@ async fn complete_current(
 }
 
 #[tauri::command]
+async fn resume_player_heartbeat(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let session = state
+        .session
+        .lock()
+        .map_err(|_| "Не удалось получить сессию.".to_string())?
+        .clone()
+        .ok_or("Сессия завершена. Войдите снова.")?;
+    let url = service_endpoint(&session.base_url, "api/player/heartbeat/")?;
+    let response = session
+        .client
+        .post(url)
+        .header("X-CSRFToken", &session.csrf_token)
+        .header("Origin", session.base_url.origin().ascii_serialization())
+        .send()
+        .await
+        .map_err(|error| format!("Не удалось проверить сессию плеера: {error}"))?;
+    if !response.status().is_success() {
+        return Err(response_error(response).await);
+    }
+    let _guard = active_session_guard(&state, &session)?;
+    start_heartbeat(&state, session, app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn skip_current(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    event_id: String,
+) -> Result<PlaybackResult, String> {
+    let session = state
+        .session
+        .lock()
+        .map_err(|_| "Не удалось получить сессию.".to_string())?
+        .clone()
+        .ok_or("Сессия завершена. Войдите снова.")?;
+    let result = queue_response(
+        &session,
+        "api/player/skip/",
+        Some(serde_json::json!({ "event": event_id })),
+    )
+    .await?;
+    let _guard = active_session_guard(&state, &session)?;
+    if result.item.is_some() {
+        start_heartbeat(&state, session, app);
+    } else {
+        stop_heartbeat(&state);
+    }
+    Ok(result)
+}
+
+fn audio_track_id(audio_url: &str, base_url: &Url) -> Option<i64> {
+    let url = Url::parse(audio_url).or_else(|_| base_url.join(audio_url)).ok()?;
+    let mut parts = url.path_segments()?;
+    if parts.next()? != "audio" {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+fn take_preloaded_audio(
+    state: &AppState,
+    session: &PlayerSession,
+    source_event_id: Option<&str>,
+    audio_url: &str,
+) -> Option<std::path::PathBuf> {
+    let expected_track_id = audio_track_id(audio_url, &session.base_url);
+    let preloaded = state.preloaded_audio.lock().ok()?.take()?;
+    if expected_track_id == Some(preloaded.track_id)
+        && source_event_id == Some(preloaded.source_event_id.as_str())
+        && Arc::ptr_eq(&session.generation, &preloaded.generation)
+        && preloaded.path.is_file()
+    {
+        Some(preloaded.path)
+    } else {
+        let _ = std::fs::remove_file(preloaded.path);
+        None
+    }
+}
+
+#[tauri::command]
+async fn preload_next_track(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    event_id: String,
+) -> Result<(), String> {
+    let session = state
+        .session
+        .lock()
+        .map_err(|_| "Не удалось получить сессию.".to_string())?
+        .clone()
+        .ok_or("Войдите в аккаунт устройства.")?;
+    clear_preloaded_audio(&state);
+    let revision = state.preload_revision.load(Ordering::Relaxed);
+    let preload_url = service_endpoint(&session.base_url, "api/player/preload/")?;
+    let response = session
+        .client
+        .post(preload_url)
+        .header("X-CSRFToken", &session.csrf_token)
+        .header("Origin", session.base_url.origin().ascii_serialization())
+        .json(&serde_json::json!({ "event": event_id }))
+        .send()
+        .await
+        .map_err(|error| format!("Не удалось подготовить следующий трек: {error}"))?;
+    if !response.status().is_success() {
+        return Ok(());
+    }
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| format!("Некорректный ответ предзагрузки: {error}"))?;
+    let Some(item) = body.get("item") else {
+        return Ok(());
+    };
+    if item.is_null() {
+        return Ok(());
+    }
+    let key = item
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("В ответе предзагрузки отсутствует ключ.")?;
+    let audio = item
+        .get("audio")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("В ответе предзагрузки отсутствует аудио.")?;
+    let track_id = audio_track_id(key, &session.base_url)
+        .ok_or("Некорректный ключ предзагрузки.")?;
+    if audio_track_id(audio, &session.base_url) != Some(track_id) {
+        return Err("Ключ предзагрузки не совпадает с аудио.".into());
+    }
+    let audio_url = Url::parse(audio)
+        .or_else(|_| session.base_url.join(audio))
+        .map_err(|error| error.to_string())?;
+    if audio_url.origin() != session.base_url.origin() {
+        return Err("Ссылка предзагрузки ведёт на другой сервис.".into());
+    }
+    let response = session
+        .client
+        .get(audio_url)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|error| format!("Не удалось загрузить следующий трек: {error}"))?;
+    if !response.status().is_success() {
+        return Ok(());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Не удалось загрузить следующий трек: {error}"))?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&cache_dir).map_err(|error| error.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let path = cache_dir.join(format!("cityshake-preload-{stamp}.mp3"));
+    std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    if state.preload_revision.load(Ordering::Relaxed) != revision {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let _session_guard = match active_session_guard(&state, &session) {
+        Ok(guard) => guard,
+        Err(error) => {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+    };
+    let previous = state
+        .preloaded_audio
+        .lock()
+        .map_err(|_| "Не удалось сохранить следующий трек.".to_string())?
+        .replace(PreloadedAudio {
+            source_event_id: event_id,
+            track_id,
+            generation: session.generation.clone(),
+            path,
+        });
+    if let Some(previous) = previous {
+        let _ = std::fs::remove_file(previous.path);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn desktop_play(
     state: State<'_, AppState>,
     app: AppHandle,
@@ -1094,6 +1382,7 @@ async fn desktop_play(
     volume: f32,
     duration: u32,
     playback_id: String,
+    preload_from_event_id: Option<String>,
 ) -> Result<(), String> {
     let session = state
         .session
@@ -1112,6 +1401,28 @@ async fn desktop_play(
         emit_player_issue(&app, "download", None, Some(&playback_id));
         return Err("Ссылка на аудио должна использовать HTTP или HTTPS.".into());
     }
+    if let Some(path) = take_preloaded_audio(
+        &state,
+        &session,
+        preload_from_event_id.as_deref(),
+        audio_url.as_str(),
+    ) {
+        let _guard = active_session_guard(&state, &session)?;
+        if state
+            .audio_commands
+            .send(AudioCommand::Play {
+                path,
+                volume: volume.clamp(0.0, 1.0),
+                fallback_duration: Duration::from_secs(duration as u64),
+            })
+            .is_err()
+        {
+            emit_player_issue(&app, "play", None, Some(&playback_id));
+            return Err("Не удалось передать трек аудиосистеме.".into());
+        }
+        return Ok(());
+    }
+
     let response = match session
         .client
         .get(audio_url)
@@ -1333,6 +1644,7 @@ pub fn run() {
             get_native_client_metadata,
             report_player_issues,
             restore_login,
+            get_native_playback_context,
             clear_saved_credentials,
             native_logout,
             autostart_supported,
@@ -1342,6 +1654,9 @@ pub fn run() {
             set_player_volumes,
             start_playback,
             complete_current,
+            resume_player_heartbeat,
+            skip_current,
+            preload_next_track,
             desktop_play,
             cache_audio_track,
             desktop_set_volume,

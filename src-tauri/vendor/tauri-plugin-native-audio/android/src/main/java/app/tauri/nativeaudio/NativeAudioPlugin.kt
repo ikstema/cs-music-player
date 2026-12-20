@@ -13,7 +13,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
+import org.json.JSONObject
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -37,6 +39,12 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
 
 private const val TAG = "plugin/native-audio"
 private const val EVENT_STATE = "native_audio_state"
@@ -53,6 +61,7 @@ private const val PROGRESS_KEY_STORY_ID = "story_id"
 private const val PROGRESS_KEY_CURRENT_TIME = "current_time"
 private const val PROGRESS_KEY_UPDATED_AT_MS = "updated_at_ms"
 private const val PROGRESS_KEY_STATUS = "status"
+private const val PROGRESS_KEY_PLAYBACK_ID = "playback_id"
 
 data class NativeAudioState(
     val status: String,
@@ -62,6 +71,12 @@ data class NativeAudioState(
     val buffering: Boolean,
     val rate: Double,
     val error: String? = null,
+    val playbackId: String? = null,
+    val completedPlaybackId: String? = null,
+    val kind: String? = null,
+    val title: String? = null,
+    val artist: String? = null,
+    val coverUrl: String? = null,
 )
 
 data class NativeAudioProgressCheckpoint(
@@ -69,6 +84,7 @@ data class NativeAudioProgressCheckpoint(
     val currentTime: Double,
     val updatedAtMs: Long,
     val status: String? = null,
+    val playbackId: String? = null,
 )
 
 @InvokeArg
@@ -78,6 +94,12 @@ class SetSourceArgs {
     var title: String? = null
     var artist: String? = null
     var artworkUrl: String? = null
+    var playbackId: String? = null
+    var kind: String? = null
+    var baseUrl: String? = null
+    var cookie: String? = null
+    var csrfToken: String? = null
+    var appVersion: String? = null
 }
 
 @InvokeArg
@@ -93,7 +115,36 @@ class SetRateArgs {
 @InvokeArg
 class SetVolumeArgs {
     var volume: Double? = null
+    var baseUrl: String? = null
+    var cookie: String? = null
+    var csrfToken: String? = null
+    var appVersion: String? = null
 }
+
+private data class NativePlaybackContext(
+    val baseUrl: String,
+    val cookie: String,
+    val csrfToken: String,
+    val appVersion: String,
+)
+
+private data class PreloadedNativeAudio(
+    val sourceEventId: String,
+    val trackId: Long,
+    val file: File,
+)
+
+private data class ServerQueueItem(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val artist: String,
+    val duration: Double,
+    val coverUrl: String,
+    val audioUrl: String,
+)
+
+private class NativeHttpFailure(val status: Int, message: String) : IOException(message)
 
 @InvokeArg
 class SaveCredentialsArgs {
@@ -114,6 +165,8 @@ private data class PendingSeekState(
 object NativeAudioRuntime {
     private val lock = Any()
     private val tickHandler = Handler(Looper.getMainLooper())
+    private val networkExecutor = Executors.newSingleThreadExecutor()
+    private val preloadExecutor = Executors.newSingleThreadExecutor()
     private var tickScheduled = false
 
     private var player: ExoPlayer? = null
@@ -123,20 +176,72 @@ object NativeAudioRuntime {
     private var lastError: String? = null
     private var pendingSeekState: PendingSeekState? = null
     private var currentStoryId: Long? = null
+    private var currentPlaybackId: String? = null
+    private var currentKind: String? = null
+    private var currentTitle: String? = null
+    private var currentArtist: String? = null
+    private var currentCoverUrl: String? = null
+    private var completedPlaybackId: String? = null
+    private var playbackContext: NativePlaybackContext? = null
+    private var preloadedAudio: PreloadedNativeAudio? = null
+    private var preloadingEventId: String? = null
+    private var advancingPlaybackId: String? = null
+    private var explicitlyPaused = false
+    private var lastProgressPositionMs = 0L
+    private var lastProgressAtMs = SystemClock.elapsedRealtime()
+    private var stallRecoveryAttempts = 0
+    private var lastStallPlaybackId: String? = null
     private var lastProgressPersistedAtMs = 0L
     private var lastProgressPersistedStoryId: Long? = null
     private var lastProgressPersistedTimeSec: Double? = null
 
     private val tickRunnable = object : Runnable {
         override fun run() {
+            var stalledPlaybackId: String? = null
             val shouldContinue = synchronized(lock) {
                 val snapshot = snapshotLocked()
                 appContext?.let { persistProgressCheckpointLocked(it, snapshot, force = false) }
+                val activePlayer = player
+                val shouldWatchProgress = activePlayer?.playWhenReady == true &&
+                    (activePlayer.isPlaying || activePlayer.playbackState == Player.STATE_BUFFERING)
+                if (shouldWatchProgress) {
+                    val now = SystemClock.elapsedRealtime()
+                    val position = activePlayer.currentPosition
+                    if (position > lastProgressPositionMs + 150L) {
+                        lastProgressPositionMs = position
+                        lastProgressAtMs = now
+                        stallRecoveryAttempts = 0
+                        lastStallPlaybackId = currentPlaybackId
+                    } else if (now - lastProgressAtMs >= 10_000L) {
+                        if (lastStallPlaybackId != currentPlaybackId) {
+                            lastStallPlaybackId = currentPlaybackId
+                            stallRecoveryAttempts = 0
+                        }
+                        if (stallRecoveryAttempts < 2) {
+                            stallRecoveryAttempts += 1
+                            val item = activePlayer.currentMediaItem
+                            if (item != null) {
+                                if (activePlayer.playbackState != Player.STATE_BUFFERING) {
+                                    activePlayer.setMediaItem(item, position)
+                                }
+                                activePlayer.prepare()
+                                activePlayer.playWhenReady = true
+                                activePlayer.play()
+                            }
+                            lastProgressAtMs = now
+                        } else {
+                            stalledPlaybackId = currentPlaybackId
+                        }
+                    }
+                }
                 NativeAudioPlugin.emitToActive(snapshot)
-                val isPlaying = player?.isPlaying == true
-                tickScheduled = isPlaying
-                isPlaying
+                val observeProgress = player?.let {
+                    it.playWhenReady && (it.isPlaying || it.playbackState == Player.STATE_BUFFERING)
+                } == true
+                tickScheduled = observeProgress
+                observeProgress
             }
+            stalledPlaybackId?.let { skipFailedTrack(it, "Позиция аудио не менялась после восстановления") }
             if (shouldContinue) {
                 val delay = synchronized(lock) { nextProgressTickDelayLocked() }
                 tickHandler.postDelayed(this, delay)
@@ -146,10 +251,22 @@ object NativeAudioRuntime {
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            var endedPlaybackId: String? = null
             if (playbackState == Player.STATE_ENDED) {
                 synchronized(lock) {
                     appContext?.let { persistProgressCheckpointLocked(it, snapshotLocked(), force = true) }
+                    endedPlaybackId = currentPlaybackId
                 }
+            }
+            syncTicking()
+            emitState()
+            endedPlaybackId?.let(::advanceCompletedTrack)
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            synchronized(lock) {
+                explicitlyPaused = !playWhenReady && player?.playbackState != Player.STATE_ENDED
+                appContext?.let { persistProgressCheckpointLocked(it, snapshotLocked(), force = true) }
             }
             syncTicking()
             emitState()
@@ -190,12 +307,15 @@ object NativeAudioRuntime {
 
         override fun onPlayerError(error: PlaybackException) {
             Log.e(TAG, "onPlayerError code=${error.errorCodeName} message=${error.message}", error)
+            val failedPlaybackId: String?
             synchronized(lock) {
                 lastError = error.message ?: "unknown"
                 pendingSeekState = null
+                failedPlaybackId = currentPlaybackId
             }
             syncTicking()
             emitState()
+            failedPlaybackId?.let { skipFailedTrack(it, error.message ?: "Ошибка декодирования") }
         }
     }
 
@@ -299,7 +419,36 @@ object NativeAudioRuntime {
         context.applicationContext.stopService(serviceIntent)
     }
 
-    fun setSource(context: Context, src: String, storyId: Long?, title: String?, artist: String?, artworkUrl: String?) {
+    fun setSource(
+        context: Context,
+        src: String,
+        storyId: Long?,
+        playbackId: String?,
+        kind: String?,
+        title: String?,
+        artist: String?,
+        artworkUrl: String?,
+        baseUrl: String?,
+        cookie: String?,
+        csrfToken: String?,
+        appVersion: String?,
+    ) {
+        val sourceEventId = synchronized(lock) {
+            updatePlaybackContextLocked(baseUrl, cookie, csrfToken, appVersion)
+            currentPlaybackId = playbackId?.takeIf { it.isNotBlank() }
+            currentKind = kind?.takeIf { it.isNotBlank() }
+            currentTitle = title
+            currentArtist = artist
+            currentCoverUrl = artworkUrl
+            completedPlaybackId = null
+            advancingPlaybackId = null
+            clearPreloadedAudioLocked()
+            explicitlyPaused = false
+            lastProgressPositionMs = 0L
+            lastProgressAtMs = SystemClock.elapsedRealtime()
+            stallRecoveryAttempts = 0
+            currentPlaybackId
+        }
         synchronized(lock) {
             ensure(context)
             val exoPlayer = player ?: return
@@ -324,6 +473,7 @@ object NativeAudioRuntime {
             syncTickingLocked()
         }
         emitState()
+        sourceEventId?.let(::preloadNextTrack)
     }
 
     fun play(context: Context) {
@@ -336,6 +486,9 @@ object NativeAudioRuntime {
             }
             pendingSeekState = null
             exoPlayer.playWhenReady = true
+            explicitlyPaused = false
+            lastProgressAtMs = SystemClock.elapsedRealtime()
+            lastProgressPositionMs = exoPlayer.currentPosition
             exoPlayer.play()
             lastError = null
             syncTickingLocked()
@@ -347,6 +500,7 @@ object NativeAudioRuntime {
         synchronized(lock) {
             ensure(context)
             pendingSeekState = null
+            explicitlyPaused = true
             player?.pause()
             syncTickingLocked()
             persistProgressCheckpointLocked(context.applicationContext, snapshotLocked(), force = true)
@@ -377,11 +531,18 @@ object NativeAudioRuntime {
         emitState()
     }
 
-    fun setVolume(context: Context, volume: Double) {
-        if (!volume.isFinite()) return
+    fun setVolume(
+        context: Context,
+        volume: Double?,
+        baseUrl: String?,
+        cookie: String?,
+        csrfToken: String?,
+        appVersion: String?,
+    ) {
         synchronized(lock) {
             ensure(context)
-            player?.volume = volume.coerceIn(0.0, 1.0).toFloat()
+            updatePlaybackContextLocked(baseUrl, cookie, csrfToken, appVersion)
+            if (volume?.isFinite() == true) player?.volume = volume.coerceIn(0.0, 1.0).toFloat()
         }
         emitState()
     }
@@ -406,21 +567,36 @@ object NativeAudioRuntime {
             currentTime = currentTime,
             updatedAtMs = updatedAtMs,
             status = status,
+            playbackId = prefs.getString(PROGRESS_KEY_PLAYBACK_ID, null),
         )
     }
 
     fun clearProgressCheckpoint(context: Context) {
         synchronized(lock) {
-            progressPrefs(context.applicationContext).edit()
-                .remove(PROGRESS_KEY_STORY_ID)
-                .remove(PROGRESS_KEY_CURRENT_TIME)
-                .remove(PROGRESS_KEY_UPDATED_AT_MS)
-                .remove(PROGRESS_KEY_STATUS)
-                .apply()
-            lastProgressPersistedAtMs = 0L
-            lastProgressPersistedStoryId = null
-            lastProgressPersistedTimeSec = null
+            clearProgressCheckpointLocked(context.applicationContext)
+            currentPlaybackId = null
+            currentKind = null
+            currentTitle = null
+            currentArtist = null
+            currentCoverUrl = null
+            completedPlaybackId = null
+            advancingPlaybackId = null
+            playbackContext = null
+            clearPreloadedAudioLocked()
         }
+    }
+
+    private fun clearProgressCheckpointLocked(context: Context) {
+        progressPrefs(context.applicationContext).edit()
+            .remove(PROGRESS_KEY_STORY_ID)
+            .remove(PROGRESS_KEY_CURRENT_TIME)
+            .remove(PROGRESS_KEY_UPDATED_AT_MS)
+            .remove(PROGRESS_KEY_STATUS)
+            .remove(PROGRESS_KEY_PLAYBACK_ID)
+            .apply()
+        lastProgressPersistedAtMs = 0L
+        lastProgressPersistedStoryId = null
+        lastProgressPersistedTimeSec = null
     }
 
     fun dispose(context: Context) {
@@ -465,14 +641,17 @@ object NativeAudioRuntime {
     }
 
     private fun syncTickingLocked() {
-        val isPlaying = player?.isPlaying == true
-        if (isPlaying && !tickScheduled) {
+        val activePlayer = player
+        val observeProgress = activePlayer?.let {
+            it.playWhenReady && (it.isPlaying || it.playbackState == Player.STATE_BUFFERING)
+        } == true
+        if (observeProgress && !tickScheduled) {
             tickScheduled = true
             tickHandler.removeCallbacks(tickRunnable)
             tickHandler.post(tickRunnable)
             return
         }
-        if (!isPlaying && tickScheduled) {
+        if (!observeProgress && tickScheduled) {
             tickScheduled = false
             tickHandler.removeCallbacks(tickRunnable)
         }
@@ -524,12 +703,433 @@ object NativeAudioRuntime {
             .putFloat(PROGRESS_KEY_CURRENT_TIME, snapshot.currentTime.toFloat())
             .putLong(PROGRESS_KEY_UPDATED_AT_MS, now)
             .putString(PROGRESS_KEY_STATUS, snapshot.status)
+            .putString(PROGRESS_KEY_PLAYBACK_ID, snapshot.playbackId)
             .apply()
 
         lastProgressPersistedAtMs = now
         lastProgressPersistedStoryId = storyId
         lastProgressPersistedTimeSec = snapshot.currentTime
     }
+
+    private fun updatePlaybackContextLocked(
+        baseUrl: String?,
+        cookie: String?,
+        csrfToken: String?,
+        appVersion: String?,
+    ) {
+        val safeBase = baseUrl?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: return
+        val safeCookie = cookie?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val safeCsrf = csrfToken?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        playbackContext = NativePlaybackContext(safeBase, safeCookie, safeCsrf, appVersion.orEmpty())
+        if (player?.playbackState == Player.STATE_ENDED && !advancingPlaybackId.isNullOrBlank()) return
+        if (player?.playbackState == Player.STATE_ENDED && currentPlaybackId != null && lastError != null) {
+            val eventId = currentPlaybackId
+            lastError = null
+            eventId?.let(::advanceCompletedTrack)
+        }
+    }
+
+    private fun clearPreloadedAudioLocked() {
+        preloadedAudio?.file?.delete()
+        preloadedAudio = null
+        preloadingEventId = null
+    }
+
+    private fun playbackContext(): NativePlaybackContext? = synchronized(lock) { playbackContext }
+
+    private fun preloadNextTrack(sourceEventId: String) {
+        val shouldStart = synchronized(lock) {
+            if (playbackContext == null || currentPlaybackId != sourceEventId) {
+                false
+            } else if (preloadingEventId == sourceEventId || preloadedAudio?.sourceEventId == sourceEventId) {
+                false
+            } else {
+                clearPreloadedAudioLocked()
+                preloadingEventId = sourceEventId
+                true
+            }
+        }
+        if (!shouldStart) return
+        preloadExecutor.execute {
+            try {
+                val context = playbackContext() ?: return@execute
+                val response = requestJson(
+                    context,
+                    "api/player/preload/",
+                    JSONObject().put("event", sourceEventId),
+                )
+                val item = response.optJSONObject("item") ?: return@execute
+                val key = item.optString("key")
+                val audioUrl = item.optString("audio")
+                if (!isSameOrigin(context.baseUrl, key) || !isSameOrigin(context.baseUrl, audioUrl)) return@execute
+                val trackId = audioTrackId(key, context.baseUrl) ?: return@execute
+                if (audioTrackId(audioUrl, context.baseUrl) != trackId) return@execute
+                val stillCurrent = synchronized(lock) {
+                    playbackContext == context && currentPlaybackId == sourceEventId && preloadingEventId == sourceEventId
+                }
+                if (!stillCurrent) return@execute
+                val file = downloadAudio(context, audioUrl)
+                synchronized(lock) {
+                    if (playbackContext == context && currentPlaybackId == sourceEventId && preloadingEventId == sourceEventId) {
+                        clearPreloadedAudioLocked()
+                        preloadedAudio = PreloadedNativeAudio(sourceEventId, trackId, file)
+                    } else {
+                        file.delete()
+                    }
+                }
+            } catch (error: Exception) {
+                Log.d(TAG, "preload skipped: ${error.message}")
+            } finally {
+                synchronized(lock) {
+                    if (preloadingEventId == sourceEventId) preloadingEventId = null
+                }
+            }
+        }
+    }
+
+    private fun advanceCompletedTrack(eventId: String) {
+        val shouldAdvance = synchronized(lock) {
+            if (currentPlaybackId != eventId || advancingPlaybackId == eventId) false
+            else {
+                advancingPlaybackId = eventId
+                true
+            }
+        }
+        if (!shouldAdvance) return
+        networkExecutor.execute { advanceFromServer(eventId, skipCurrent = false) }
+    }
+
+    private fun skipFailedTrack(eventId: String, reason: String) {
+        val shouldSkip = synchronized(lock) {
+            if (currentPlaybackId != eventId || advancingPlaybackId == eventId) false
+            else {
+                advancingPlaybackId = eventId
+                true
+            }
+        }
+        if (!shouldSkip) return
+        Log.w(TAG, "Skipping failed playback $eventId: $reason")
+        networkExecutor.execute { advanceFromServer(eventId, skipCurrent = true) }
+    }
+
+    private fun advanceFromServer(firstEventId: String, skipCurrent: Boolean) {
+        var eventId = firstEventId
+        var shouldSkip = skipCurrent
+        var retryDelay = 2_000L
+        var failedItems = 0
+
+        while (true) {
+            val context = playbackContext()
+            if (context == null) {
+                failAdvance("Сессия воспроизведения недоступна.")
+                return
+            }
+
+            val response = try {
+                requestJson(
+                    context,
+                    if (shouldSkip) "api/player/skip/" else "api/player/complete/",
+                    JSONObject().put("event", eventId),
+                )
+            } catch (error: NativeHttpFailure) {
+                if (error.status == 409) {
+                    Thread.sleep(retryDelay)
+                    retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                    continue
+                }
+                if (error.status == 408 || error.status == 429 || error.status >= 500) {
+                    try {
+                        Thread.sleep(retryDelay)
+                        retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                        continue
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        failAdvance("Ожидание продолжения эфира прервано.")
+                        return
+                    }
+                }
+                if (error.status == 401 || error.status == 403) {
+                    failAdvance("Сервис запретил продолжение эфира (HTTP ${error.status}).")
+                    return
+                }
+                if (error.status == 408 || error.status == 429 || error.status >= 500) {
+                    Thread.sleep(retryDelay)
+                    retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                    continue
+                }
+                failAdvance("Не удалось получить следующий трек (HTTP ${error.status}).")
+                return
+            } catch (error: Exception) {
+                Thread.sleep(retryDelay)
+                retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                continue
+            }
+
+            retryDelay = 2_000L
+            val item = parseQueueItem(response.optJSONObject("item"), context.baseUrl)
+            if (item == null) {
+                finishEmptyQueue(if (shouldSkip) null else eventId)
+                return
+            }
+            val started = try {
+                playServerItem(
+                    item,
+                    context,
+                    sourceEventId = eventId,
+                    completedEventId = if (shouldSkip) null else eventId,
+                )
+            } catch (error: NativeHttpFailure) {
+                if (error.status == 401 || error.status == 403 || error.status == 409) {
+                    failAdvance("Не удалось загрузить трек (HTTP ${error.status}).")
+                    return
+                }
+                if (error.status == 408 || error.status == 429 || error.status >= 500) {
+                    Thread.sleep(retryDelay)
+                    retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                    continue
+                }
+                if (error.status == 404) false else {
+                    failAdvance("Не удалось загрузить трек (HTTP ${error.status}).")
+                    return
+                }
+            } catch (_: Exception) {
+                Thread.sleep(retryDelay)
+                retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                continue
+            }
+            if (started) return
+
+            failedItems += 1
+            if (failedItems >= 5) {
+                failAdvance("Не удалось загрузить несколько треков подряд.")
+                return
+            }
+            eventId = item.id
+            shouldSkip = true
+        }
+    }
+
+    private fun playServerItem(
+        item: ServerQueueItem,
+        context: NativePlaybackContext,
+        sourceEventId: String,
+        completedEventId: String?,
+    ): Boolean {
+        val file = try {
+            takeMatchingPreload(item, sourceEventId) ?: downloadAudio(context, item.audioUrl)
+        } catch (error: NativeHttpFailure) {
+            if (error.status == 401 || error.status == 403 || error.status == 409) {
+                failAdvance("Не удалось загрузить трек (HTTP ${error.status}).")
+                return true
+            }
+            if (error.status == 404) {
+                synchronized(lock) {
+                    advancingPlaybackId = item.id
+                    currentPlaybackId = item.id
+                }
+                return false
+            }
+            throw error
+        } catch (error: Exception) {
+            throw error
+        }
+
+        val audioContext = appContext ?: run {
+            file.delete()
+            failAdvance("Аудиосервис Android недоступен.")
+            return true
+        }
+        val volume = try {
+            val settings = requestJson(context, "api/player/volume/", null, method = "GET")
+            val music = settings.optDouble("music_volume", 1.0).coerceIn(0.0, 1.0)
+            val ad = settings.optDouble("ad_volume", music).coerceIn(0.0, 1.0)
+            if (item.kind == "ad") ad else music
+        } catch (_: Exception) {
+            1.0
+        }
+
+        val transitioned = synchronized(lock) {
+            if (playbackContext != context) {
+                file.delete()
+                false
+            } else {
+                val exoPlayer = player ?: run {
+                    file.delete()
+                    return@synchronized false
+                }
+                val previousSourcePath = exoPlayer.currentMediaItem?.localConfiguration?.uri?.path
+                completedPlaybackId = completedEventId
+                currentPlaybackId = item.id
+                currentKind = item.kind
+                currentTitle = item.title
+                currentArtist = item.artist
+                currentCoverUrl = item.coverUrl
+                currentStoryId = System.currentTimeMillis()
+                explicitlyPaused = false
+                lastError = null
+                advancingPlaybackId = null
+                stallRecoveryAttempts = 0
+                lastProgressPositionMs = 0L
+                lastProgressAtMs = SystemClock.elapsedRealtime()
+                appContext?.let(::clearProgressCheckpointLocked)
+                exoPlayer.setMediaItem(buildMediaItem(Uri.fromFile(file).toString(), item.title, item.artist, item.coverUrl))
+                exoPlayer.volume = volume.toFloat()
+                previousSourcePath?.let { path ->
+                    runCatching {
+                        val previousFile = File(path)
+                        if (previousFile.parentFile?.canonicalFile == audioContext.cacheDir.canonicalFile &&
+                            previousFile.name.startsWith("cityshake-audio-") && previousFile.name.endsWith(".mp3") &&
+                            previousFile != file
+                        ) previousFile.delete()
+                    }
+                }
+                exoPlayer.prepare()
+                exoPlayer.playWhenReady = true
+                exoPlayer.play()
+                syncTickingLocked()
+                true
+            }
+        }
+        if (!transitioned) return true
+        startService(audioContext)
+        emitState()
+        preloadNextTrack(item.id)
+        return true
+    }
+
+    private fun takeMatchingPreload(item: ServerQueueItem, sourceEventId: String): File? {
+        val id = audioTrackId(item.audioUrl, playbackContext()?.baseUrl ?: return null) ?: return null
+        val preload = synchronized(lock) {
+            val candidate = preloadedAudio
+            if (candidate?.sourceEventId == sourceEventId && candidate.trackId == id) {
+                preloadedAudio = null
+                candidate
+            } else {
+                clearPreloadedAudioLocked()
+                null
+            }
+        }
+        return preload?.file?.takeIf { it.isFile }
+    }
+
+    private fun finishEmptyQueue(completedEventId: String?) {
+        synchronized(lock) {
+            completedPlaybackId = completedEventId
+            currentPlaybackId = null
+            currentKind = null
+            currentTitle = null
+            currentArtist = null
+            currentCoverUrl = null
+            advancingPlaybackId = null
+            lastError = null
+            clearPreloadedAudioLocked()
+        }
+        emitState()
+    }
+
+    private fun failAdvance(message: String) {
+        synchronized(lock) {
+            advancingPlaybackId = null
+            lastError = message
+        }
+        emitState()
+    }
+
+    private fun parseQueueItem(value: JSONObject?, baseUrl: String): ServerQueueItem? {
+        value ?: return null
+        val id = value.optString("id").takeIf { it.isNotBlank() } ?: return null
+        val audio = value.optString("audio").takeIf { it.isNotBlank() } ?: return null
+        if (!isSameOrigin(baseUrl, audio)) return null
+        val cover = value.optString("cover")
+        val coverUrl = if (cover.isBlank()) "" else runCatching { URL(URL(baseUrl), cover).toString() }.getOrDefault(cover)
+        return ServerQueueItem(
+            id = id,
+            kind = value.optString("kind", "music"),
+            title = value.optString("title", ""),
+            artist = value.optString("artist", ""),
+            duration = value.optDouble("duration", 0.0),
+            coverUrl = coverUrl,
+            audioUrl = audio,
+        )
+    }
+
+    private fun audioTrackId(audioPath: String, baseUrl: String): Long? = runCatching {
+        val url = URL(URL(baseUrl), audioPath)
+        val pieces = url.path.split('/').filter { it.isNotBlank() }
+        if (pieces.size < 2 || pieces[0] != "audio") null else pieces[1].toLongOrNull()
+    }.getOrNull()
+
+    private fun requestJson(
+        context: NativePlaybackContext,
+        path: String,
+        body: JSONObject?,
+        method: String = "POST",
+    ): JSONObject {
+        val url = URL(URL(context.baseUrl), path)
+        val connection = url.openConnection() as HttpURLConnection
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 60_000
+        connection.requestMethod = method
+        connection.setRequestProperty("Cookie", context.cookie)
+        connection.setRequestProperty("Origin", originOf(context.baseUrl))
+        connection.setRequestProperty("X-CSRFToken", context.csrfToken)
+        if (body != null) {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        }
+        val code = connection.responseCode
+        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+        val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        connection.disconnect()
+        if (code !in 200..299) throw NativeHttpFailure(code, text.ifBlank { "HTTP $code" })
+        return if (text.isBlank()) JSONObject() else JSONObject(text)
+    }
+
+    private fun downloadAudio(context: NativePlaybackContext, audioPath: String): File {
+        if (!isSameOrigin(context.baseUrl, audioPath)) throw IOException("Ссылка на аудио ведёт на другой сервис.")
+        val url = URL(URL(context.baseUrl), audioPath)
+        val connection = url.openConnection() as HttpURLConnection
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 60_000
+        connection.requestMethod = "GET"
+        connection.setRequestProperty("Cookie", context.cookie)
+        connection.setRequestProperty("Origin", originOf(context.baseUrl))
+        connection.setRequestProperty("X-CSRFToken", context.csrfToken)
+        val code = connection.responseCode
+        if (code !in 200..299) {
+            val message = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            connection.disconnect()
+            throw NativeHttpFailure(code, message.ifBlank { "HTTP $code" })
+        }
+        val app = appContext ?: throw IOException("Аудиосервис Android недоступен.")
+        val target = File.createTempFile("cityshake-audio-", ".mp3", app.cacheDir)
+        try {
+            connection.inputStream.use { input ->
+                FileOutputStream(target).use { output -> input.copyTo(output) }
+            }
+        } catch (error: Exception) {
+            target.delete()
+            throw error
+        } finally {
+            connection.disconnect()
+        }
+        if (target.length() == 0L) {
+            target.delete()
+            throw IOException("Сервис вернул пустой аудиофайл.")
+        }
+        return target
+    }
+
+    private fun originOf(baseUrl: String): String {
+        val url = URL(baseUrl)
+        val port = if (url.port >= 0 && url.port != url.defaultPort) ":${url.port}" else ""
+        return "${url.protocol}://${url.host}$port"
+    }
+
+    private fun isSameOrigin(baseUrl: String, path: String): Boolean = runCatching {
+        originOf(URL(URL(baseUrl), path).toString()) == originOf(baseUrl)
+    }.getOrDefault(false)
 
     private fun buildMediaItem(src: String, title: String?, artist: String?, artworkUrl: String?): MediaItem {
         val metadataBuilder = MediaMetadata.Builder()
@@ -555,6 +1155,12 @@ object NativeAudioRuntime {
                 buffering = false,
                 rate = 1.0,
                 error = null,
+            playbackId = currentPlaybackId,
+            completedPlaybackId = completedPlaybackId,
+            kind = currentKind,
+            title = currentTitle,
+            artist = currentArtist,
+            coverUrl = currentCoverUrl,
             )
 
         val rawDurationMs = exoPlayer.duration
@@ -576,6 +1182,7 @@ object NativeAudioRuntime {
             seekState?.shouldResume == true -> "playing"
             effectiveBuffering -> "loading"
             effectiveIsPlaying -> "playing"
+            explicitlyPaused -> "paused"
             else -> "idle"
         }
 
@@ -587,6 +1194,12 @@ object NativeAudioRuntime {
             buffering = effectiveBuffering,
             rate = exoPlayer.playbackParameters.speed.toDouble(),
             error = lastError,
+            playbackId = currentPlaybackId,
+            completedPlaybackId = completedPlaybackId,
+            kind = currentKind,
+            title = currentTitle,
+            artist = currentArtist,
+            coverUrl = currentCoverUrl,
         )
     }
 
@@ -640,7 +1253,20 @@ class NativeAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         runCatching {
-            NativeAudioRuntime.setSource(activity.applicationContext, src, args.id, args.title, args.artist, args.artworkUrl)
+            NativeAudioRuntime.setSource(
+                activity.applicationContext,
+                src,
+                args.id,
+                args.playbackId,
+                args.kind,
+                args.title,
+                args.artist,
+                args.artworkUrl,
+                args.baseUrl,
+                args.cookie,
+                args.csrfToken,
+                args.appVersion,
+            )
         }.onSuccess {
             invoke.resolve(toJsObject(NativeAudioRuntime.getState(activity.applicationContext)))
         }.onFailure {
@@ -710,13 +1336,20 @@ class NativeAudioPlugin(private val activity: Activity) : Plugin(activity) {
     fun setVolume(invoke: Invoke) {
         val args = invoke.parseArgs(SetVolumeArgs::class.java)
         val volume = args.volume
-        if (volume == null || !volume.isFinite() || volume !in 0.0..1.0) {
+        if (volume != null && (!volume.isFinite() || volume !in 0.0..1.0)) {
             invoke.reject("volume must be between 0 and 1")
             return
         }
 
         runCatching {
-            NativeAudioRuntime.setVolume(activity.applicationContext, volume)
+            NativeAudioRuntime.setVolume(
+                activity.applicationContext,
+                volume,
+                args.baseUrl,
+                args.cookie,
+                args.csrfToken,
+                args.appVersion,
+            )
         }.onSuccess {
             invoke.resolve(toJsObject(NativeAudioRuntime.getState(activity.applicationContext)))
         }.onFailure {
@@ -932,6 +1565,12 @@ class NativeAudioPlugin(private val activity: Activity) : Plugin(activity) {
         payload.put("buffering", state.buffering)
         payload.put("rate", state.rate)
         if (!state.error.isNullOrBlank()) payload.put("error", state.error)
+        if (!state.playbackId.isNullOrBlank()) payload.put("playbackId", state.playbackId)
+        if (!state.completedPlaybackId.isNullOrBlank()) payload.put("completedPlaybackId", state.completedPlaybackId)
+        if (!state.kind.isNullOrBlank()) payload.put("kind", state.kind)
+        if (!state.title.isNullOrBlank()) payload.put("title", state.title)
+        if (!state.artist.isNullOrBlank()) payload.put("artist", state.artist)
+        if (!state.coverUrl.isNullOrBlank()) payload.put("coverUrl", state.coverUrl)
         return payload
     }
 
@@ -941,6 +1580,7 @@ class NativeAudioPlugin(private val activity: Activity) : Plugin(activity) {
         payload.put("currentTime", checkpoint.currentTime)
         payload.put("updatedAtMs", checkpoint.updatedAtMs)
         if (!checkpoint.status.isNullOrBlank()) payload.put("status", checkpoint.status)
+        if (!checkpoint.playbackId.isNullOrBlank()) payload.put("playbackId", checkpoint.playbackId)
         return payload
     }
 
