@@ -11,7 +11,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-data class StoredCredentials(val username: String, val password: String)
+data class StoredCredentials(val username: String, val password: String, val previous: String)
 
 object NativeCredentialStore {
     private const val KEY_ALIAS = "cityshake-player-credentials"
@@ -19,12 +19,13 @@ object NativeCredentialStore {
     private const val CREDENTIALS_KEY = "encrypted_credentials"
     private const val IV_LENGTH = 12
 
-    fun save(context: Context, username: String, password: String) {
+    fun save(context: Context, username: String, password: String, previous: String) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val cleartext = JSONObject()
             .put("username", username)
             .put("password", password)
+            .put("previous", previous)
             .toString()
             .toByteArray(Charsets.UTF_8)
         val encrypted = cipher.doFinal(cleartext)
@@ -52,7 +53,7 @@ object NativeCredentialStore {
         val username = json.optString("username")
         val password = json.optString("password")
         require(username.isNotBlank() && password.isNotEmpty()) { "Сохранённые данные входа повреждены." }
-        return StoredCredentials(username, password)
+        return StoredCredentials(username, password, json.optString("previous"))
     }
 
     fun clear(context: Context) {

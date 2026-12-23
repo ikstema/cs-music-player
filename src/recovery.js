@@ -1,3 +1,8 @@
+// Android WebView 96 supports AbortSignal but lacks throwIfAborted().
+export function checkAborted(signal) {
+  if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+}
+
 export function extractHttpStatus(error) {
   const match = String(error).match(/HTTP\s+([45]\d\d)|\(([45]\d\d)\)/i)
   return Number(match?.[1] || match?.[2]) || undefined
@@ -26,15 +31,15 @@ export async function withRecovery(operation, signal, onRetry, sleep = wait) {
   while (!signal.aborted) {
     try {
       const result = await operation()
-      signal.throwIfAborted()
+      checkAborted(signal)
       return result
     } catch (error) {
-      signal.throwIfAborted()
+      checkAborted(signal)
       if (!isTransient(error)) throw error
       onRetry(error, delay)
       await sleep(delay, signal)
       delay = Math.min(delay * 2, 30000)
     }
   }
-  signal.throwIfAborted()
+  checkAborted(signal)
 }

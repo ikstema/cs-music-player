@@ -473,7 +473,7 @@ html[data-client-platform="android"] .mobile-page-home {
 }
 
 html[data-client-platform="android"] .album-wrap {
-  width: min(52vw, 240px);
+  width: min(52vw, 19vh, 240px);
 }
 
 html[data-client-platform="android"] .track-meta h1 {

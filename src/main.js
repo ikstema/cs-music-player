@@ -1,4 +1,4 @@
-import { extractHttpStatus, isTransient, withRecovery } from './recovery.js'
+import { checkAborted, extractHttpStatus, isTransient, withRecovery } from './recovery.js'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
@@ -172,6 +172,22 @@ bindPlaybackEvents().catch((error) => showError(error))
 initializeApp().catch((error) => showRestoreError(error))
 window.setInterval(updateProgress, 500)
 
+async function saveAndroidAccount({ username, password }) {
+  const { cookie, csrfToken } = await invoke('get_native_playback_context')
+  await invoke('plugin:native-audio|save_credentials', {
+    username, password, previous: JSON.stringify({ cookie, csrfToken }),
+  })
+}
+
+async function restoreAndroidAccount(saved) {
+  const result = await invoke('native_login', {
+    baseUrl: SERVICE_URL, username: saved.username, password: saved.password,
+    previous: saved.previous ? JSON.parse(saved.previous) : null,
+  })
+  if (!isLoggingOut) await saveAndroidAccount(saved)
+  return result
+}
+
 async function bindPlaybackEvents() {
   await listen('player-session-error', ({ payload }) => {
     showError(payload?.message || payload)
@@ -234,7 +250,7 @@ async function login(event) {
     })
     if (isAndroid) {
       try {
-        await invoke('plugin:native-audio|save_credentials', {
+        await saveAndroidAccount({
           username: usernameInput.value.trim(),
           password: passwordInput.value,
         })
@@ -309,26 +325,15 @@ async function checkDesktopRelease() {
 async function checkAndroidRelease() {
   pendingDesktopUpdate = null
   pendingAndroidUpdate = null
-  const response = await fetch('https://api.github.com/repos/ikstema/cs-music-player/releases/latest', {
-    headers: { Accept: 'application/vnd.github+json' },
-  })
-  if (!response.ok) throw new Error(`GitHub вернул HTTP ${response.status}`)
-
-  const release = await response.json()
+  const version = (await invoke('android_release_version')).replace(/^v/, '')
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Некорректная версия обновления')
   const currentVersion = await getVersion()
-  const apk = release.assets?.find((asset) => asset.name === 'cityshake-player-android-arm64.apk')
-  if (!apk || !isVersionNewer(release.tag_name, currentVersion)) {
+  if (!isVersionNewer(version, currentVersion)) {
     setUpdateStatus(`Версия ${currentVersion} актуальна.`, 'success')
     return
   }
-
-  const downloadUrl = new URL(apk.browser_download_url)
-  if (downloadUrl.protocol !== 'https:' || downloadUrl.hostname !== 'github.com') {
-    throw new Error('Ссылка на APK ведёт не на GitHub Releases')
-  }
-
-  pendingDesktopUpdate = null
-  pendingAndroidUpdate = { version: release.tag_name, downloadUrl: downloadUrl.href }
+  const downloadUrl = `https://github.com/ikstema/cs-music-player/releases/download/v${version}/cityshake-player-android-arm64.apk`
+  pendingAndroidUpdate = { version, downloadUrl }
   setUpdateStatus(`Доступна версия ${release.tag_name}.`, 'available')
   await showUpdatePrompt({ version: release.tag_name, actionLabel: 'Обновить' })
 }
@@ -474,11 +479,7 @@ async function restoreSavedAccount() {
         showFreshLogin()
         return
       }
-      result = await invoke('native_login', {
-        baseUrl: SERVICE_URL,
-        username: saved.username,
-        password: saved.password,
-      })
+      result = await restoreAndroidAccount(saved)
     }
     if (!result) {
       showFreshLogin()
@@ -539,7 +540,7 @@ async function enterPlayer(result) {
       const nativeState = await getState()
       state.pendingAndroidCheckpoint = await getProgressCheckpoint()
       syncAndroidNativeState(nativeState)
-      await resumeHeartbeatWhenAccepted()
+      if (nativeState.playbackId) await resumeHeartbeatWhenAccepted()
     } catch (error) {
       console.warn('Не удалось восстановить фоновый плеер:', error)
       setTrack(null)
@@ -587,7 +588,7 @@ function syncAndroidNativeState(nativeState) {
   }
   state.nativeCurrentTime = Number(nativeState.currentTime) || 0
   state.nativeDuration = Number(nativeState.duration) || 0
-  const completedPlaybackId = nativeState.completedPlaybackId
+  const completedPlaybackId = nativeState.status === 'ended' ? nativeState.playbackId : nativeState.completedPlaybackId
   if (completedPlaybackId && completedPlaybackId !== lastNativeCompletedPlaybackId) {
     if (state.currentItem?.id === completedPlaybackId) addHistoryItem(state.currentItem)
     lastNativeCompletedPlaybackId = completedPlaybackId
@@ -615,6 +616,11 @@ function syncAndroidNativeState(nativeState) {
   }
 
   setPlaybackState(nativeState.status === 'playing')
+  if (nativeState.status === 'ended' && nativeState.playbackId) {
+    document.querySelector('#live-label').textContent = 'ПОДКЛЮЧЕНИЕ'
+    playLabel.textContent = 'Ожидаем следующий трек'
+    playDescription.textContent = 'Эфир продолжится автоматически'
+  }
   if (nativeState.status === 'error' && nativeState.error) {
     reportPlayerFailure('play', nativeState.error, nativeState.playbackId)
     showError(nativeState.error)
@@ -632,11 +638,7 @@ async function recoverPlayerSession() {
     if (isAndroid) {
       const saved = await invoke('plugin:native-audio|load_credentials')
       if (!saved?.hasCredentials) throw new Error('Сессия истекла. Войдите в аккаунт снова.')
-      result = await invoke('native_login', {
-        baseUrl: SERVICE_URL,
-        username: saved.username,
-        password: saved.password,
-      })
+      result = await restoreAndroidAccount(saved)
     } else {
       result = await invoke('restore_login', { baseUrl: SERVICE_URL, force: true })
     }
@@ -774,6 +776,7 @@ async function startOrRetry() {
       showError(result.message || 'В плейлисте пока нет доступных треков.')
       return
     }
+    if (isAndroid) await invoke('plugin:native-audio|set_playback_heartbeat_active', { active: true })
     issueReporter.recover('empty')
     clearPlaybackRetry(true)
     const checkpoint = state.pendingAndroidCheckpoint
@@ -916,7 +919,7 @@ async function playItem(item, signal, options = {}) {
         playbackId: item.id,
       })
       try {
-        signal.throwIfAborted()
+        checkAborted(signal)
         await setSource({
           src: cachedAudioUrl,
           id: Date.now(),
@@ -927,9 +930,9 @@ async function playItem(item, signal, options = {}) {
           artworkUrl: item.coverUrl || undefined,
           ...state.nativeContext,
         })
-        signal.throwIfAborted()
+        checkAborted(signal)
         await invoke('plugin:native-audio|set_volume', { volume, ...state.nativeContext })
-        signal.throwIfAborted()
+        checkAborted(signal)
         const checkpoint = options.resumeCheckpoint
         if (checkpoint && Number(checkpoint.currentTime) > 0) {
           await invoke('plugin:native-audio|seek_to', { position: Number(checkpoint.currentTime) })
@@ -950,7 +953,7 @@ async function playItem(item, signal, options = {}) {
       })
       void invoke('preload_next_track', { eventId: item.id }).catch(() => {})
     }
-    signal.throwIfAborted()
+    checkAborted(signal)
     state.startedAt = Date.now()
     issueReporter.recover('buffer', 'download', 'play', 'offline')
     setPlaybackState(true)
@@ -964,6 +967,7 @@ async function handleTrackEnded() {
   const { signal } = playbackController
   state.isCompleting = true
   const finishedItem = state.currentItem
+  addHistoryItem(finishedItem)
   state.elapsedBase = elapsedSeconds()
   state.startedAt = null
   setPlaybackState(false)
@@ -977,7 +981,6 @@ async function handleTrackEnded() {
     completed = true
     playerError.textContent = ''
     issueReporter.recover('complete', 'offline')
-    addHistoryItem(finishedItem)
     if (result.item) {
       await playWithRecovery(result.item, signal, { preloadFromEventId: finishedItem.id })
     } else {
@@ -1302,6 +1305,7 @@ function volumeForItem(item) {
 }
 
 function addHistoryItem(item) {
+  if (state.history.some(entry => entry.id === item.id)) return
   state.history.unshift({ ...item, finishedAt: new Date() })
   state.history = state.history.slice(0, 30)
   renderHistory()

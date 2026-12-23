@@ -157,6 +157,7 @@ private class NativeHttpFailure(val status: Int, message: String) : IOException(
 
 @InvokeArg
 class SaveCredentialsArgs {
+    var previous: String? = null
     var username: String? = null
     var password: String? = null
 }
@@ -194,7 +195,12 @@ object NativeAudioRuntime {
     private var completedPlaybackId: String? = null
     private var playbackContext: NativePlaybackContext? = null
     private var preloadedAudio: PreloadedNativeAudio? = null
-    private var preloadingEventId: String? = null
+    private class PendingAudio(val event: String, val context: NativePlaybackContext) {
+        val done = java.util.concurrent.CountDownLatch(1)
+        @Volatile var track: Long? = null
+        @Volatile var cancelled = false
+    }
+    private var pendingAudio: PendingAudio? = null
     private var advancingPlaybackId: String? = null
     private var explicitlyPaused = false
     private var lastProgressPositionMs = 0L
@@ -360,7 +366,7 @@ object NativeAudioRuntime {
                 .build()
             exoPlayer.setAudioAttributes(audioAttributes, true)
             exoPlayer.setHandleAudioBecomingNoisy(true)
-            exoPlayer.setWakeMode(C.WAKE_MODE_LOCAL)
+            exoPlayer.setWakeMode(C.WAKE_MODE_NETWORK)
             exoPlayer.addListener(playerListener)
             player = exoPlayer
             mediaSessionPlayer = object : ForwardingPlayer(exoPlayer) {
@@ -422,6 +428,15 @@ object NativeAudioRuntime {
     fun initialize(context: Context) {
         ensure(context)
         emitState()
+    }
+
+    fun hasSession(): Boolean = synchronized(lock) {
+        currentPlaybackId != null && playbackContext != null
+    }
+
+    fun waitingForNextItem(): Boolean = synchronized(lock) {
+        currentPlaybackId != null && !explicitlyPaused && lastError == null &&
+            (advancingPlaybackId != null || player?.playbackState == Player.STATE_ENDED)
     }
 
     fun startService(context: Context) {
@@ -507,7 +522,8 @@ object NativeAudioRuntime {
             ensure(context)
             val exoPlayer = player ?: return
             if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                exoPlayer.seekTo(0L)
+                currentPlaybackId?.let(::advanceCompletedTrack)
+                return
             }
             pendingSeekState = null
             exoPlayer.playWhenReady = true
@@ -705,7 +721,18 @@ object NativeAudioRuntime {
         return powerManager?.isInteractive ?: true
     }
 
+    private fun <T> onPlayerThread(block: () -> T): T {
+        if (Looper.myLooper() == tickHandler.looper) return block()
+        val task = java.util.concurrent.FutureTask<T> { block() }
+        check(tickHandler.post(task))
+        return task.get()
+    }
+
     private fun emitState() {
+        if (Looper.myLooper() != tickHandler.looper) {
+            tickHandler.post { emitState() }
+            return
+        }
         val snapshot = synchronized(lock) { snapshotLocked() }
         reportHeartbeatIfChanged(snapshot)
         NativeAudioPlugin.emitToActive(snapshot)
@@ -774,10 +801,12 @@ object NativeAudioRuntime {
     }
 
     private fun sendPlaybackHeartbeat() {
-        val current = synchronized(lock) {
-            if (!playbackHeartbeatActive) return
-            playbackContext to heartbeatPlaybackStateLocked(snapshotLocked())
-        }
+        val current = onPlayerThread {
+            synchronized(lock) {
+                if (!playbackHeartbeatActive) null
+                else playbackContext to heartbeatPlaybackStateLocked(snapshotLocked())
+            }
+        } ?: return
         val context = current.first ?: return
         val connection = runCatching {
             (URL(URL(context.baseUrl), "api/player/heartbeat/").openConnection() as HttpURLConnection).apply {
@@ -879,27 +908,23 @@ object NativeAudioRuntime {
     private fun clearPreloadedAudioLocked() {
         preloadedAudio?.file?.delete()
         preloadedAudio = null
-        preloadingEventId = null
+        pendingAudio?.let { it.cancelled = true; it.done.countDown() }
+        pendingAudio = null
     }
 
     private fun playbackContext(): NativePlaybackContext? = synchronized(lock) { playbackContext }
 
     private fun preloadNextTrack(sourceEventId: String) {
-        val shouldStart = synchronized(lock) {
-            if (playbackContext == null || currentPlaybackId != sourceEventId) {
-                false
-            } else if (preloadingEventId == sourceEventId || preloadedAudio?.sourceEventId == sourceEventId) {
-                false
-            } else {
-                clearPreloadedAudioLocked()
-                preloadingEventId = sourceEventId
-                true
-            }
+        val pending = synchronized(lock) {
+            val context = playbackContext ?: return
+            if (currentPlaybackId != sourceEventId || pendingAudio?.event == sourceEventId ||
+                preloadedAudio?.sourceEventId == sourceEventId) return
+            clearPreloadedAudioLocked()
+            PendingAudio(sourceEventId, context).also { pendingAudio = it }
         }
-        if (!shouldStart) return
         preloadExecutor.execute {
             try {
-                val context = playbackContext() ?: return@execute
+                val context = pending.context
                 val response = requestJson(
                     context,
                     "api/player/preload/",
@@ -912,12 +937,13 @@ object NativeAudioRuntime {
                 val trackId = audioTrackId(key, context.baseUrl) ?: return@execute
                 if (audioTrackId(audioUrl, context.baseUrl) != trackId) return@execute
                 val stillCurrent = synchronized(lock) {
-                    playbackContext == context && currentPlaybackId == sourceEventId && preloadingEventId == sourceEventId
+                    playbackContext == context && currentPlaybackId == sourceEventId && pendingAudio === pending
                 }
                 if (!stillCurrent) return@execute
-                val file = downloadAudio(context, audioUrl)
+                pending.track = trackId
+                val file = downloadAudio(context, audioUrl, pending)
                 synchronized(lock) {
-                    if (playbackContext == context && currentPlaybackId == sourceEventId && preloadingEventId == sourceEventId) {
+                    if (playbackContext == context && currentPlaybackId == sourceEventId && pendingAudio === pending) {
                         clearPreloadedAudioLocked()
                         preloadedAudio = PreloadedNativeAudio(sourceEventId, trackId, file)
                     } else {
@@ -925,10 +951,11 @@ object NativeAudioRuntime {
                     }
                 }
             } catch (error: Exception) {
-                Log.d(TAG, "preload skipped: ${error.message}")
+                Log.d(TAG, "Preload unavailable: ${error.javaClass.simpleName}")
             } finally {
                 synchronized(lock) {
-                    if (preloadingEventId == sourceEventId) preloadingEventId = null
+                    if (pendingAudio === pending) pendingAudio = null
+                    pending.done.countDown()
                 }
             }
         }
@@ -966,52 +993,38 @@ object NativeAudioRuntime {
         var failedItems = 0
 
         while (true) {
-            val context = playbackContext()
+            val context = synchronized(lock) {
+                if (advancingPlaybackId != eventId || currentPlaybackId != eventId) return
+                playbackContext
+            }
             if (context == null) {
                 failAdvance("Сессия воспроизведения недоступна.")
                 return
             }
 
             val response = try {
+                val buffered = synchronized(lock) {
+                    preloadedAudio?.sourceEventId == eventId || pendingAudio?.let {
+                        it.event == eventId && it.context == context && it.track != null
+                    } == true
+                }
                 requestJson(
                     context,
                     if (shouldSkip) "api/player/skip/" else "api/player/complete/",
-                    JSONObject().put("event", eventId),
+                    JSONObject().put("event", eventId).put("buffered", buffered),
                 )
-            } catch (error: NativeHttpFailure) {
-                if (error.status == 409) {
-                    Thread.sleep(retryDelay)
-                    retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
-                    continue
-                }
-                if (error.status == 408 || error.status == 429 || error.status >= 500) {
-                    try {
-                        Thread.sleep(retryDelay)
-                        retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
-                        continue
-                    } catch (interrupted: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        failAdvance("Ожидание продолжения эфира прервано.")
-                        return
-                    }
-                }
-                if (error.status == 401 || error.status == 403) {
-                    failAdvance("Сервис запретил продолжение эфира (HTTP ${error.status}).")
+            } catch (error: Exception) {
+                val status = (error as? NativeHttpFailure)?.status
+                Log.w(TAG, "Queue transition: ${error.javaClass.simpleName}, HTTP $status")
+                if (status != null && status !in setOf(408, 409, 429) && status < 500) {
+                    failAdvance("Не удалось получить следующий трек (HTTP $status).")
                     return
                 }
-                if (error.status == 408 || error.status == 429 || error.status >= 500) {
-                    Thread.sleep(retryDelay)
-                    retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
-                    continue
-                }
-                failAdvance("Не удалось получить следующий трек (HTTP ${error.status}).")
-                return
-            } catch (error: Exception) {
                 Thread.sleep(retryDelay)
-                retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                retryDelay = (retryDelay * 2).coerceAtMost(10_000L)
                 continue
             }
-
+            if (synchronized(lock) { currentPlaybackId != eventId || advancingPlaybackId != eventId }) return
             retryDelay = 2_000L
             val item = parseQueueItem(response.optJSONObject("item"), context.baseUrl)
             if (item == null) {
@@ -1039,7 +1052,12 @@ object NativeAudioRuntime {
                     failAdvance("Не удалось загрузить трек (HTTP ${error.status}).")
                     return
                 }
-            } catch (_: Exception) {
+            } catch (error: java.util.concurrent.ExecutionException) {
+                Log.e(TAG, "Player transition failed", error.cause)
+                failAdvance("Не удалось запустить следующий трек.")
+                return
+            } catch (error: Exception) {
+                Log.w(TAG, "Next audio: ${error.javaClass.simpleName}")
                 Thread.sleep(retryDelay)
                 retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
                 continue
@@ -1095,8 +1113,16 @@ object NativeAudioRuntime {
             1.0
         }
 
+        onPlayerThread { transitionToItem(item, context, sourceEventId, completedEventId, file, audioContext, volume) }
+        return true
+    }
+
+    private fun transitionToItem(
+        item: ServerQueueItem, context: NativePlaybackContext, sourceEventId: String,
+        completedEventId: String?, file: File, audioContext: Context, volume: Double,
+    ) {
         val transitioned = synchronized(lock) {
-            if (playbackContext != context) {
+            if (playbackContext != context || advancingPlaybackId != sourceEventId || currentPlaybackId != sourceEventId) {
                 file.delete()
                 false
             } else {
@@ -1139,16 +1165,25 @@ object NativeAudioRuntime {
                 true
             }
         }
-        if (!transitioned) return true
-        startService(audioContext)
+        if (!transitioned) return
         emitState()
         preloadNextTrack(item.id)
-        return true
     }
 
     private fun takeMatchingPreload(item: ServerQueueItem, sourceEventId: String): File? {
         val id = audioTrackId(item.audioUrl, playbackContext()?.baseUrl ?: return null) ?: return null
+        // Never block the UI or heartbeat. Join only the confirmed track.
+        val pending = synchronized(lock) {
+            pendingAudio?.takeIf { it.event == sourceEventId && it.context == playbackContext }
+        }
+        if (pending != null && (pending.track == null || pending.track == id)) {
+            Log.d(TAG, "Waiting for existing preload")
+            pending.done.await()
+        }
         val preload = synchronized(lock) {
+            if (currentPlaybackId != sourceEventId || advancingPlaybackId != sourceEventId) {
+                throw IOException("Track changed")
+            }
             val candidate = preloadedAudio
             if (candidate?.sourceEventId == sourceEventId && candidate.trackId == id) {
                 preloadedAudio = null
@@ -1217,7 +1252,7 @@ object NativeAudioRuntime {
         val url = URL(URL(context.baseUrl), path)
         val connection = url.openConnection() as HttpURLConnection
         connection.connectTimeout = 15_000
-        connection.readTimeout = 60_000
+        connection.readTimeout = 12_000
         connection.requestMethod = method
         connection.setRequestProperty("Cookie", context.cookie)
         connection.setRequestProperty("Origin", originOf(context.baseUrl))
@@ -1235,12 +1270,16 @@ object NativeAudioRuntime {
         return if (text.isBlank()) JSONObject() else JSONObject(text)
     }
 
-    private fun downloadAudio(context: NativePlaybackContext, audioPath: String): File {
+    private fun downloadAudio(context: NativePlaybackContext, audioPath: String, pending: PendingAudio? = null): File {
+        fun checkActive() {
+            if (pending?.cancelled == true || playbackContext() != context) throw IOException("Download cancelled")
+        }
+        checkActive()
         if (!isSameOrigin(context.baseUrl, audioPath)) throw IOException("Ссылка на аудио ведёт на другой сервис.")
         val url = URL(URL(context.baseUrl), audioPath)
         val connection = url.openConnection() as HttpURLConnection
         connection.connectTimeout = 15_000
-        connection.readTimeout = 60_000
+        connection.readTimeout = 15_000
         connection.requestMethod = "GET"
         connection.setRequestProperty("Cookie", context.cookie)
         connection.setRequestProperty("Origin", originOf(context.baseUrl))
@@ -1251,11 +1290,20 @@ object NativeAudioRuntime {
             connection.disconnect()
             throw NativeHttpFailure(code, message.ifBlank { "HTTP $code" })
         }
+        val expectedBytes = connection.contentLengthLong
         val app = appContext ?: throw IOException("Аудиосервис Android недоступен.")
         val target = File.createTempFile("cityshake-audio-", ".mp3", app.cacheDir)
         try {
             connection.inputStream.use { input ->
-                FileOutputStream(target).use { output -> input.copyTo(output) }
+                FileOutputStream(target).use { output ->
+                    val bytes = ByteArray(32768)
+                    while (true) {
+                        checkActive()
+                        val size = input.read(bytes)
+                        if (size < 0) break
+                        output.write(bytes, 0, size)
+                    }
+                }
             }
         } catch (error: Exception) {
             target.delete()
@@ -1263,9 +1311,9 @@ object NativeAudioRuntime {
         } finally {
             connection.disconnect()
         }
-        if (target.length() == 0L) {
+        if (target.length() == 0L || (expectedBytes > 0 && target.length() != expectedBytes)) {
             target.delete()
-            throw IOException("Сервис вернул пустой аудиофайл.")
+            throw IOException("Аудиофайл загружен не полностью.")
         }
         return target
     }
@@ -1368,9 +1416,15 @@ object NativeAudioRuntime {
 }
 
 @TauriPlugin
-class NativeAudioPlugin(private val activity: Activity) : Plugin(activity) {
+class NativeAudioPlugin(private var activity: Activity) : Plugin(activity) {
 
     init {
+        activeInstance = this
+    }
+
+    override fun onResume(activity: androidx.appcompat.app.AppCompatActivity) {
+        super.onResume(activity)
+        this.activity = activity
         activeInstance = this
     }
 
@@ -1532,6 +1586,7 @@ class NativeAudioPlugin(private val activity: Activity) : Plugin(activity) {
             if (credentials != null) {
                 result.put("username", credentials.username)
                 result.put("password", credentials.password)
+                result.put("previous", credentials.previous)
             }
             invoke.resolve(result)
         }.onFailure {
@@ -1550,7 +1605,7 @@ class NativeAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         runCatching {
-            NativeCredentialStore.save(activity.applicationContext, username, password)
+            NativeCredentialStore.save(activity.applicationContext, username, password, args.previous.orEmpty())
         }.onSuccess {
             invoke.resolve()
         }.onFailure {

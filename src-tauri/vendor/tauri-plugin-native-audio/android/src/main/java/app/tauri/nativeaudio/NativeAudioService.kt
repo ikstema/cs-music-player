@@ -19,6 +19,7 @@ private const val NOTIFICATION_ICON_NAME = "ic_notification"
 
 class NativeAudioService : MediaSessionService() {
     private var notificationManager: PlayerNotificationManager? = null
+    private var inForeground = false
     private var appLargeIcon: Bitmap? = null
 
     override fun onCreate() {
@@ -33,6 +34,12 @@ class NativeAudioService : MediaSessionService() {
 
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
         // PlayerNotificationManager is the single source for media controls in notification shade.
+    }
+
+    override fun onTaskRemoved(rootIntent: android.content.Intent?) {
+        // MediaSessionService cannot see our custom notification's foreground state.
+        if (inForeground && NativeAudioRuntime.hasSession()) return
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
@@ -80,9 +87,18 @@ class NativeAudioService : MediaSessionService() {
             .setNotificationListener(
                 object : PlayerNotificationManager.NotificationListener {
                     override fun onNotificationPosted(notificationId: Int, notification: Notification, ongoing: Boolean) {
-                        if (ongoing) {
-                            startForeground(notificationId, notification)
-                        } else {
+                        // Keep the existing foreground session between tracks, including offline retries.
+                        if (ongoing && !inForeground) {
+                            try {
+                                startForeground(notificationId, notification)
+                                inForeground = true
+                            } catch (error: IllegalStateException) {
+                                if (Build.VERSION.SDK_INT < 31 ||
+                                    error !is android.app.ForegroundServiceStartNotAllowedException) throw error
+                                android.util.Log.w("NativeAudioService", "Background playback denied by Android")
+                                player.pause()
+                            }
+                        } else if (!ongoing && inForeground && !NativeAudioRuntime.waitingForNextItem()) {
                             stopForegroundCompat(remove = false)
                         }
                     }
@@ -131,6 +147,7 @@ class NativeAudioService : MediaSessionService() {
     }
 
     private fun stopForegroundCompat(remove: Boolean) {
+        inForeground = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(if (remove) Service.STOP_FOREGROUND_REMOVE else Service.STOP_FOREGROUND_DETACH)
             return

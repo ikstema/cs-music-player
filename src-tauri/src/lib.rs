@@ -25,7 +25,15 @@ struct AppState {
     volume_revision: Arc<AtomicU64>,
     audio_commands: mpsc::Sender<AudioCommand>,
     preloaded_audio: Mutex<Option<PreloadedAudio>>,
-    preload_revision: AtomicU64,
+    pending_audio: Mutex<Option<PendingAudio>>,
+}
+
+struct PendingAudio {
+    source: String,
+    track: Option<i64>,
+    generation: Arc<()>,
+    done: tokio::sync::watch::Receiver<()>,
+    _cancel: tokio::sync::oneshot::Sender<()>,
 }
 
 struct PreloadedAudio {
@@ -165,6 +173,7 @@ struct ApiError {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Deserialize, Serialize)]
 struct SavedCredentials {
+    previous: Option<PriorSession>,
     username: String,
     password: String,
 }
@@ -176,9 +185,14 @@ fn credential_entry() -> Result<keyring::Entry, String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn save_credentials(username: &str, password: &str) -> Result<(), String> {
+fn save_credentials(
+    username: &str,
+    password: &str,
+    previous: Option<PriorSession>,
+) -> Result<(), String> {
     let entry = credential_entry()?;
     let value = serde_json::to_string(&SavedCredentials {
+        previous,
         username: username.to_string(),
         password: password.to_string(),
     })
@@ -224,7 +238,7 @@ impl AppState {
             volume_revision: Arc::new(AtomicU64::new(u64::MAX)),
             audio_commands,
             preloaded_audio: Mutex::new(None),
-            preload_revision: AtomicU64::new(0),
+            pending_audio: Mutex::new(None),
         }
     }
 }
@@ -796,14 +810,35 @@ async fn queue_response(
 }
 
 #[tauri::command]
+async fn android_release_version() -> Result<String, String> {
+    let response = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?
+        .get("https://github.com/ikstema/cs-music-player/releases/latest/download/latest.json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let manifest: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+    manifest["version"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "Нет версии обновления".into())
+}
+
+#[tauri::command]
 async fn native_login(
     state: State<'_, AppState>,
     app: AppHandle,
     base_url: String,
     username: String,
     password: String,
+    previous: Option<PriorSession>,
 ) -> Result<LoginResult, String> {
-    authenticate_player(&state, app, base_url, &username, &password, true).await
+    authenticate_player(&state, app, base_url, &username, &password, previous).await
 }
 
 #[tauri::command]
@@ -923,7 +958,7 @@ async fn restore_login(
             base_url,
             &credentials.username,
             &credentials.password,
-            false,
+            credentials.previous,
         )
         .await
         .map(Some);
@@ -949,22 +984,27 @@ async fn clear_saved_credentials() -> Result<(), String> {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PriorSession {
+    cookie: String,
+    csrf_token: String,
+}
+
 async fn authenticate_player(
     state: &AppState,
     app: AppHandle,
     base_url: String,
     username: &str,
     password: &str,
-    remember: bool,
+    previous: Option<PriorSession>,
 ) -> Result<LoginResult, String> {
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = remember;
-
     stop_heartbeat(state);
     let base_url = normalized_service_url(&base_url)?;
     let jar = Arc::new(Jar::default());
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(15))
         .cookie_provider(jar.clone())
         .user_agent(format!("CityshakePlayer/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -997,8 +1037,31 @@ async fn authenticate_player(
         .map_err(|error| format!("Некорректный ответ сервиса: {error}"))?;
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if remember {
-        save_credentials(username.trim(), password)?;
+    {
+        let current = jar.cookies(&base_url).and_then(|value| {
+            Some(PriorSession {
+                cookie: value.to_str().ok()?.to_owned(),
+                csrf_token: login.csrf_token.clone(),
+            })
+        });
+        save_credentials(username.trim(), password, current)?;
+    }
+
+    // Only after fresh authentication. Never attach the new cookie jar to logout.
+    if let Some(old) = previous.filter(|_| base_url.as_str() == "https://player.cityshake.media/") {
+        if let Ok(old_client) = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+        {
+            let _ = old_client
+                .post("https://player.cityshake.media/api/player/native/logout/")
+                .header("Cookie", old.cookie)
+                .header("X-CSRFToken", old.csrf_token)
+                .header("Origin", "https://player.cityshake.media")
+                .send()
+                .await;
+        }
     }
 
     let session = PlayerSession {
@@ -1228,7 +1291,9 @@ fn active_session_guard<'a>(
 }
 
 fn clear_preloaded_audio(state: &AppState) {
-    state.preload_revision.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut pending) = state.pending_audio.lock() {
+        pending.take();
+    }
     let path = state
         .preloaded_audio
         .lock()
@@ -1272,10 +1337,24 @@ async fn complete_current(
         .map_err(|_| "Не удалось получить сессию.".to_string())?
         .clone()
         .ok_or("Сессия завершена. Войдите снова.")?;
+    let buffered = state.pending_audio.lock().is_ok_and(|slot| {
+        slot.as_ref().is_some_and(|job| {
+            job.source == event_id
+                && job.track.is_some()
+                && job.done.has_changed().is_ok()
+                && Arc::ptr_eq(&session.generation, &job.generation)
+        })
+    }) || state.preloaded_audio.lock().is_ok_and(|cached| {
+        cached.as_ref().is_some_and(|track| {
+            track.source_event_id == event_id
+                && Arc::ptr_eq(&session.generation, &track.generation)
+                && track.path.is_file()
+        })
+    });
     let result = queue_response(
         &session,
         "api/player/complete/",
-        Some(serde_json::json!({ "event": event_id })),
+        Some(serde_json::json!({ "event": event_id, "buffered": buffered })),
     )
     .await?;
     let _guard = active_session_guard(&state, &session)?;
@@ -1383,7 +1462,20 @@ async fn preload_next_track(
         .clone()
         .ok_or("Войдите в аккаунт устройства.")?;
     clear_preloaded_audio(&state);
-    let revision = state.preload_revision.load(Ordering::Relaxed);
+
+    let (_completion_guard, done) = tokio::sync::watch::channel(());
+    let identity = done.clone();
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    {
+        let _guard = active_session_guard(&state, &session)?;
+        *state.pending_audio.lock().map_err(|e| e.to_string())? = Some(PendingAudio {
+            source: event_id.clone(),
+            track: None,
+            generation: session.generation.clone(),
+            done,
+            _cancel: cancel,
+        });
+    }
     let preload_url = service_endpoint(&session.base_url, "api/player/preload/")?;
     let response = session
         .client
@@ -1426,20 +1518,27 @@ async fn preload_next_track(
     if audio_url.origin() != session.base_url.origin() {
         return Err("Ссылка предзагрузки ведёт на другой сервис.".into());
     }
-    let response = session
-        .client
-        .get(audio_url)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-        .map_err(|error| format!("Не удалось загрузить следующий трек: {error}"))?;
-    if !response.status().is_success() {
-        return Ok(());
+    {
+        let mut slot = state.pending_audio.lock().map_err(|e| e.to_string())?;
+        let Some(job) = slot.as_mut().filter(|job| job.done.same_channel(&identity)) else {
+            return Ok(());
+        };
+        job.track = Some(track_id);
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("Не удалось загрузить следующий трек: {error}"))?;
+    let download = async {
+        let response = session
+            .client
+            .get(audio_url)
+            .timeout(Duration::from_secs(900))
+            .send()
+            .await?
+            .error_for_status()?;
+        response.bytes().await
+    };
+    let bytes = tokio::select! {
+        _ = cancelled => return Ok(()),
+        result = download => result.map_err(|e| e.to_string())?,
+    };
     if bytes.is_empty() {
         return Ok(());
     }
@@ -1454,10 +1553,6 @@ async fn preload_next_track(
         .as_nanos();
     let path = cache_dir.join(format!("cityshake-preload-{stamp}.mp3"));
     std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
-    if state.preload_revision.load(Ordering::Relaxed) != revision {
-        let _ = std::fs::remove_file(path);
-        return Ok(());
-    }
     let _session_guard = match active_session_guard(&state, &session) {
         Ok(guard) => guard,
         Err(error) => {
@@ -1465,6 +1560,14 @@ async fn preload_next_track(
             return Err(error);
         }
     };
+    let mut slot = state.pending_audio.lock().map_err(|e| e.to_string())?;
+    if !slot
+        .as_ref()
+        .is_some_and(|job| job.done.same_channel(&identity))
+    {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
     let previous = state
         .preloaded_audio
         .lock()
@@ -1475,10 +1578,31 @@ async fn preload_next_track(
             generation: session.generation.clone(),
             path,
         });
+    slot.take();
     if let Some(previous) = previous {
         let _ = std::fs::remove_file(previous.path);
     }
     Ok(())
+}
+
+fn join_preload(
+    slot: &Mutex<Option<PendingAudio>>,
+    generation: &Arc<()>,
+    source: Option<&str>,
+    track: Option<i64>,
+) -> Result<Option<tokio::sync::watch::Receiver<()>>, String> {
+    let mut slot = slot.lock().map_err(|e| e.to_string())?;
+    if let Some(job) = slot.as_ref().filter(|job| {
+        Some(job.source.as_str()) == source
+            && track.is_some()
+            && (job.track.is_none() || job.track == track)
+            && Arc::ptr_eq(&job.generation, generation)
+    }) {
+        Ok(Some(job.done.clone()))
+    } else {
+        slot.take();
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -1508,6 +1632,17 @@ async fn desktop_play(
         emit_player_issue(&app, "download", None, Some(&playback_id));
         return Err("Ссылка на аудио должна использовать HTTP или HTTPS.".into());
     }
+    // A closed channel means the preload has either published its file or failed.
+    let pending = join_preload(
+        &state.pending_audio,
+        &session.generation,
+        preload_from_event_id.as_deref(),
+        audio_track_id(audio_url.as_str(), &session.base_url),
+    )?;
+    if let Some(mut done) = pending {
+        let _ = done.changed().await;
+        active_session_guard(&state, &session).map(drop)?;
+    }
     if let Some(path) = take_preloaded_audio(
         &state,
         &session,
@@ -1533,7 +1668,7 @@ async fn desktop_play(
     let response = match session
         .client
         .get(audio_url)
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(900))
         .send()
         .await
     {
@@ -1619,7 +1754,7 @@ async fn cache_audio_track(
     let response = match session
         .client
         .get(audio_url)
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(900))
         .send()
         .await
     {
@@ -1748,6 +1883,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             native_login,
+            android_release_version,
             get_native_client_metadata,
             report_player_issues,
             restore_login,
@@ -1834,5 +1970,43 @@ mod playback_telemetry_tests {
             desktop_playback_status(false, false, false, Duration::ZERO, None),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    #[tokio::test]
+    async fn matching_download_waits_and_mismatches_cancel() {
+        let session = Arc::new(());
+        for (generation, source, track, matches) in [
+            (session.clone(), "event", 7, true),
+            (session.clone(), "ad", 7, false),
+            (session.clone(), "event", 8, false),
+            (Arc::new(()), "event", 7, false),
+        ] {
+            let (finish, done) = tokio::sync::watch::channel(());
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+            let slot = Mutex::new(Some(PendingAudio {
+                source: "event".into(),
+                track: Some(7),
+                generation: session.clone(),
+                done,
+                _cancel: cancel,
+            }));
+            let result = join_preload(&slot, &generation, Some(source), Some(track)).unwrap();
+            assert_eq!(result.is_some(), matches);
+            if let Some(mut receiver) = result {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(5), receiver.changed())
+                        .await
+                        .is_err()
+                );
+                drop(finish);
+                assert!(receiver.changed().await.is_err());
+            } else {
+                assert!(cancelled.await.is_err());
+            }
+        }
     }
 }
