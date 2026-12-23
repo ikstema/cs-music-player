@@ -10,6 +10,7 @@ permissions = [
   "allow-seek-to",
   "allow-set-rate",
   "allow-set-volume",
+  "allow-set-playback-heartbeat-active",
   "allow-load-credentials",
   "allow-save-credentials",
   "allow-clear-credentials",

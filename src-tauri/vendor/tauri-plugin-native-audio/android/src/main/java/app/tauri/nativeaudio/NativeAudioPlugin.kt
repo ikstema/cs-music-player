@@ -45,6 +45,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "plugin/native-audio"
 private const val EVENT_STATE = "native_audio_state"
@@ -77,6 +79,8 @@ data class NativeAudioState(
     val title: String? = null,
     val artist: String? = null,
     val coverUrl: String? = null,
+    val heartbeatErrorStatus: Int? = null,
+    val heartbeatErrorMessage: String? = null,
 )
 
 data class NativeAudioProgressCheckpoint(
@@ -119,6 +123,11 @@ class SetVolumeArgs {
     var cookie: String? = null
     var csrfToken: String? = null
     var appVersion: String? = null
+}
+
+@InvokeArg
+class SetPlaybackHeartbeatActiveArgs {
+    var active: Boolean? = null
 }
 
 private data class NativePlaybackContext(
@@ -166,6 +175,7 @@ object NativeAudioRuntime {
     private val lock = Any()
     private val tickHandler = Handler(Looper.getMainLooper())
     private val networkExecutor = Executors.newSingleThreadExecutor()
+    private val heartbeatExecutor = Executors.newSingleThreadScheduledExecutor()
     private val preloadExecutor = Executors.newSingleThreadExecutor()
     private var tickScheduled = false
 
@@ -189,11 +199,19 @@ object NativeAudioRuntime {
     private var explicitlyPaused = false
     private var lastProgressPositionMs = 0L
     private var lastProgressAtMs = SystemClock.elapsedRealtime()
+    private var hasAudioProgress = false
+    private var recoveryStartedAtMs: Long? = null
     private var stallRecoveryAttempts = 0
     private var lastStallPlaybackId: String? = null
     private var lastProgressPersistedAtMs = 0L
     private var lastProgressPersistedStoryId: Long? = null
     private var lastProgressPersistedTimeSec: Double? = null
+    private var playbackHeartbeatActive = false
+    private var playbackHeartbeatTask: ScheduledFuture<*>? = null
+    private var lastHeartbeatPlaybackState: String? = null
+    private var heartbeatImmediateQueued = false
+    private var heartbeatErrorStatus: Int? = null
+    private var heartbeatErrorMessage: String? = null
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -210,9 +228,12 @@ object NativeAudioRuntime {
                     if (position > lastProgressPositionMs + 150L) {
                         lastProgressPositionMs = position
                         lastProgressAtMs = now
+                        hasAudioProgress = true
+                        recoveryStartedAtMs = null
                         stallRecoveryAttempts = 0
                         lastStallPlaybackId = currentPlaybackId
                     } else if (now - lastProgressAtMs >= 10_000L) {
+                        if (recoveryStartedAtMs == null) recoveryStartedAtMs = now
                         if (lastStallPlaybackId != currentPlaybackId) {
                             lastStallPlaybackId = currentPlaybackId
                             stallRecoveryAttempts = 0
@@ -234,6 +255,7 @@ object NativeAudioRuntime {
                         }
                     }
                 }
+                reportHeartbeatIfChanged(snapshot)
                 NativeAudioPlugin.emitToActive(snapshot)
                 val observeProgress = player?.let {
                     it.playWhenReady && (it.isPlaying || it.playbackState == Player.STATE_BUFFERING)
@@ -446,6 +468,8 @@ object NativeAudioRuntime {
             explicitlyPaused = false
             lastProgressPositionMs = 0L
             lastProgressAtMs = SystemClock.elapsedRealtime()
+            hasAudioProgress = false
+            recoveryStartedAtMs = null
             stallRecoveryAttempts = 0
             currentPlaybackId
         }
@@ -489,6 +513,9 @@ object NativeAudioRuntime {
             explicitlyPaused = false
             lastProgressAtMs = SystemClock.elapsedRealtime()
             lastProgressPositionMs = exoPlayer.currentPosition
+            hasAudioProgress = false
+            recoveryStartedAtMs = null
+            stallRecoveryAttempts = 0
             exoPlayer.play()
             lastError = null
             syncTickingLocked()
@@ -600,6 +627,7 @@ object NativeAudioRuntime {
     }
 
     fun dispose(context: Context) {
+        setPlaybackHeartbeatActive(false)
         synchronized(lock) {
             persistProgressCheckpointLocked(context.applicationContext, snapshotLocked(), force = true)
             tickHandler.removeCallbacks(tickRunnable)
@@ -678,7 +706,125 @@ object NativeAudioRuntime {
 
     private fun emitState() {
         val snapshot = synchronized(lock) { snapshotLocked() }
+        reportHeartbeatIfChanged(snapshot)
         NativeAudioPlugin.emitToActive(snapshot)
+    }
+
+    fun setPlaybackHeartbeatActive(active: Boolean) {
+        val sendImmediately = synchronized(lock) {
+            if (active) {
+                playbackHeartbeatActive = true
+                heartbeatErrorStatus = null
+                heartbeatErrorMessage = null
+                lastHeartbeatPlaybackState = heartbeatPlaybackStateLocked(snapshotLocked())
+                if (playbackHeartbeatTask == null || playbackHeartbeatTask?.isCancelled == true) {
+                    playbackHeartbeatTask = heartbeatExecutor.scheduleAtFixedRate(
+                        { sendPlaybackHeartbeat() },
+                        30L,
+                        30L,
+                        TimeUnit.SECONDS,
+                    )
+                }
+                true
+            } else {
+                playbackHeartbeatActive = false
+                playbackHeartbeatTask?.cancel(false)
+                playbackHeartbeatTask = null
+                lastHeartbeatPlaybackState = null
+                heartbeatImmediateQueued = false
+                false
+            }
+        }
+        if (sendImmediately) heartbeatExecutor.execute { sendPlaybackHeartbeat() }
+        emitState()
+    }
+
+    private fun heartbeatPlaybackStateLocked(snapshot: NativeAudioState): String? {
+        if (snapshot.playbackId.isNullOrBlank() || snapshot.status == "ended") return null
+        if (snapshot.status == "paused") return "paused"
+        if (snapshot.status == "error" || stallRecoveryAttempts >= 2) return "stalled"
+
+        val now = SystemClock.elapsedRealtime()
+        val sinceProgress = now - lastProgressAtMs
+        val recoveringFor = recoveryStartedAtMs?.let { now - it }
+        if (snapshot.isPlaying && hasAudioProgress && sinceProgress < 15_000L) return "playing"
+        if (recoveringFor != null && recoveringFor >= 60_000L) return "stalled"
+        if (recoveringFor != null || snapshot.buffering || sinceProgress < 15_000L) return "recovering"
+        return "stalled"
+    }
+
+    private fun reportHeartbeatIfChanged(snapshot: NativeAudioState) {
+        val shouldQueue = synchronized(lock) {
+            if (!playbackHeartbeatActive) return
+            val current = heartbeatPlaybackStateLocked(snapshot)
+            if (current == lastHeartbeatPlaybackState) return
+            lastHeartbeatPlaybackState = current
+            if (heartbeatImmediateQueued) false else {
+                heartbeatImmediateQueued = true
+                true
+            }
+        }
+        if (shouldQueue) {
+            heartbeatExecutor.execute {
+                synchronized(lock) { heartbeatImmediateQueued = false }
+                sendPlaybackHeartbeat()
+            }
+        }
+    }
+
+    private fun sendPlaybackHeartbeat() {
+        val current = synchronized(lock) {
+            if (!playbackHeartbeatActive) return
+            playbackContext to heartbeatPlaybackStateLocked(snapshotLocked())
+        }
+        val context = current.first ?: return
+        val connection = runCatching {
+            (URL(URL(context.baseUrl), "api/player/heartbeat/").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8_000
+                readTimeout = 10_000
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Cookie", context.cookie)
+                setRequestProperty("X-CSRFToken", context.csrfToken)
+                setRequestProperty("Origin", originOf(context.baseUrl))
+            }
+        }.getOrNull() ?: return
+
+        try {
+            val payload = JSONObject()
+            current.second?.let { payload.put("playback", it) }
+            connection.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val status = connection.responseCode
+            if (status in 200..299) {
+                val clearedError = synchronized(lock) {
+                    val hadError = heartbeatErrorStatus != null || heartbeatErrorMessage != null
+                    heartbeatErrorStatus = null
+                    heartbeatErrorMessage = null
+                    hadError
+                }
+                if (clearedError) emitState()
+            } else if (status == 401 || status == 403 || status == 409) {
+                val message = when (status) {
+                    401 -> "Сессия истекла. Переподключаем плеер."
+                    403 -> "Плеер отключён или доступ закрыт."
+                    else -> "Плеер используется на другом устройстве."
+                }
+                synchronized(lock) {
+                    playbackHeartbeatActive = false
+                    playbackHeartbeatTask?.cancel(false)
+                    playbackHeartbeatTask = null
+                    heartbeatErrorStatus = status
+                    heartbeatErrorMessage = message
+                }
+                emitState()
+            }
+        } catch (_: Exception) {
+            // Heartbeats are intentionally not queued. The next interval uses the current audio state.
+        } finally {
+            connection.disconnect()
+        }
     }
 
     private fun progressPrefs(context: Context): SharedPreferences =
@@ -1155,12 +1301,14 @@ object NativeAudioRuntime {
                 buffering = false,
                 rate = 1.0,
                 error = null,
-            playbackId = currentPlaybackId,
-            completedPlaybackId = completedPlaybackId,
-            kind = currentKind,
-            title = currentTitle,
-            artist = currentArtist,
-            coverUrl = currentCoverUrl,
+                playbackId = currentPlaybackId,
+                completedPlaybackId = completedPlaybackId,
+                kind = currentKind,
+                title = currentTitle,
+                artist = currentArtist,
+                coverUrl = currentCoverUrl,
+                heartbeatErrorStatus = heartbeatErrorStatus,
+                heartbeatErrorMessage = heartbeatErrorMessage,
             )
 
         val rawDurationMs = exoPlayer.duration
@@ -1200,6 +1348,8 @@ object NativeAudioRuntime {
             title = currentTitle,
             artist = currentArtist,
             coverUrl = currentCoverUrl,
+            heartbeatErrorStatus = heartbeatErrorStatus,
+            heartbeatErrorMessage = heartbeatErrorMessage,
         )
     }
 
@@ -1355,6 +1505,18 @@ class NativeAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }.onFailure {
             invoke.reject(it.message ?: "setVolume failed")
         }
+    }
+
+    @Command
+    fun setPlaybackHeartbeatActive(invoke: Invoke) {
+        val args = invoke.parseArgs(SetPlaybackHeartbeatActiveArgs::class.java)
+        val active = args.active
+        if (active == null) {
+            invoke.reject("active is required")
+            return
+        }
+        NativeAudioRuntime.setPlaybackHeartbeatActive(active)
+        invoke.resolve()
     }
 
     @Command
@@ -1571,6 +1733,8 @@ class NativeAudioPlugin(private val activity: Activity) : Plugin(activity) {
         if (!state.title.isNullOrBlank()) payload.put("title", state.title)
         if (!state.artist.isNullOrBlank()) payload.put("artist", state.artist)
         if (!state.coverUrl.isNullOrBlank()) payload.put("coverUrl", state.coverUrl)
+        if (state.heartbeatErrorStatus != null) payload.put("heartbeatErrorStatus", state.heartbeatErrorStatus)
+        if (!state.heartbeatErrorMessage.isNullOrBlank()) payload.put("heartbeatErrorMessage", state.heartbeatErrorMessage)
         return payload
     }
 

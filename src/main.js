@@ -83,6 +83,7 @@ let isLoggingOut = false
 let sessionRecoveryPromise = null
 let heartbeatResumeTimer = null
 let lastNativeCompletedPlaybackId = null
+let lastNativeHeartbeatErrorStatus = null
 let consecutivePlaybackFailures = 0
 let desktopSkippingPlaybackId = null
 let playbackController = new AbortController()
@@ -538,7 +539,7 @@ async function enterPlayer(result) {
       const nativeState = await getState()
       state.pendingAndroidCheckpoint = await getProgressCheckpoint()
       syncAndroidNativeState(nativeState)
-      if (state.currentItem?.id) void resumeHeartbeatWhenAccepted()
+      await resumeHeartbeatWhenAccepted()
     } catch (error) {
       console.warn('Не удалось восстановить фоновый плеер:', error)
       setTrack(null)
@@ -569,6 +570,21 @@ function isRecentPlaybackCheckpoint(checkpoint) {
 
 function syncAndroidNativeState(nativeState) {
   if (!nativeState) return
+  const heartbeatErrorStatus = Number(nativeState.heartbeatErrorStatus) || null
+  if (heartbeatErrorStatus == null) {
+    lastNativeHeartbeatErrorStatus = null
+  } else if (heartbeatErrorStatus !== lastNativeHeartbeatErrorStatus) {
+    lastNativeHeartbeatErrorStatus = heartbeatErrorStatus
+    const message = nativeState.heartbeatErrorMessage || `Ошибка heartbeat (${heartbeatErrorStatus}).`
+    if (heartbeatErrorStatus === 401) {
+      void recoverPlayerSession()
+    } else if (heartbeatErrorStatus === 409) {
+      playerError.textContent = 'Ждём подтверждения сессии от сервера…'
+      void resumeHeartbeatWhenAccepted()
+    } else {
+      showError(message)
+    }
+  }
   state.nativeCurrentTime = Number(nativeState.currentTime) || 0
   state.nativeDuration = Number(nativeState.duration) || 0
   const completedPlaybackId = nativeState.completedPlaybackId
@@ -651,6 +667,9 @@ async function resumeHeartbeatWhenAccepted() {
   }
   try {
     await invoke('resume_player_heartbeat')
+    if (isAndroid) {
+      await invoke('plugin:native-audio|set_playback_heartbeat_active', { active: true })
+    }
     return true
   } catch (error) {
     if (Number(extractHttpStatus(error)) === 409 && !isLoggingOut) {
@@ -1024,6 +1043,9 @@ async function logout() {
     volumeSyncTimer = null
   }
   playerError.textContent = ''
+  if (isAndroid && state.nativeReady) {
+    await invoke('plugin:native-audio|set_playback_heartbeat_active', { active: false }).catch(() => {})
+  }
   try {
     if (isAndroid) await invoke('plugin:native-audio|clear_credentials')
     else await invoke('clear_saved_credentials')

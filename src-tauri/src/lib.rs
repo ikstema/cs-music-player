@@ -21,6 +21,7 @@ struct PlayerSession {
 struct AppState {
     session: Mutex<Option<PlayerSession>>,
     heartbeat_stop: Mutex<Option<Arc<AtomicBool>>>,
+    playback_state: tokio::sync::watch::Sender<Option<String>>,
     volume_revision: Arc<AtomicU64>,
     audio_commands: mpsc::Sender<AudioCommand>,
     preloaded_audio: Mutex<Option<PreloadedAudio>>,
@@ -214,10 +215,12 @@ fn delete_credentials() -> Result<(), String> {
 impl AppState {
     fn new(app: &AppHandle) -> Self {
         let (audio_commands, receiver) = mpsc::channel();
-        spawn_audio_worker(app.clone(), receiver);
+        let (playback_state, _) = tokio::sync::watch::channel(None);
+        spawn_audio_worker(app.clone(), receiver, playback_state.clone());
         Self {
             session: Mutex::new(None),
             heartbeat_stop: Mutex::new(None),
+            playback_state,
             volume_revision: Arc::new(AtomicU64::new(u64::MAX)),
             audio_commands,
             preloaded_audio: Mutex::new(None),
@@ -226,7 +229,11 @@ impl AppState {
     }
 }
 
-fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
+fn spawn_audio_worker(
+    app: AppHandle,
+    receiver: mpsc::Receiver<AudioCommand>,
+    playback_state: tokio::sync::watch::Sender<Option<String>>,
+) {
     #[cfg(not(target_os = "android"))]
     std::thread::spawn(move || {
         use rodio::{MixerDeviceSink, Player};
@@ -242,6 +249,8 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
         let mut current_duration = Duration::ZERO;
         let mut last_position = Duration::ZERO;
         let mut last_progress_at = Instant::now();
+        let mut has_progress = false;
+        let mut recovery_started_at = None;
         let mut next_progress_at = Instant::now();
         let mut next_device_check_at = Instant::now();
         let mut next_recovery_at = Instant::now();
@@ -273,6 +282,8 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                             current_volume = volume.clamp(0.0, 1.0);
                             last_position = Duration::ZERO;
                             last_progress_at = Instant::now();
+                            has_progress = false;
+                            recovery_started_at = None;
                             next_progress_at = Instant::now();
                             next_device_check_at = Instant::now();
                             next_recovery_at = Instant::now();
@@ -287,6 +298,8 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                                 current_file = Some(path);
                                 last_position = Duration::ZERO;
                                 last_progress_at = Instant::now();
+                                has_progress = false;
+                                recovery_started_at = Some(Instant::now());
                                 next_recovery_at = Instant::now() + Duration::from_secs(5);
                                 active = true;
                             } else {
@@ -306,8 +319,12 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                     paused = false;
                     if let Some(sink) = sink.as_ref() {
                         sink.play();
+                        last_position = sink.get_pos();
                         last_progress_at = Instant::now();
+                        has_progress = false;
+                        recovery_started_at = None;
                     } else if active {
+                        recovery_started_at.get_or_insert_with(Instant::now);
                         next_recovery_at = Instant::now();
                     }
                 }
@@ -333,6 +350,7 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
             }
 
             if !active {
+                set_playback_telemetry(&playback_state, None);
                 continue;
             }
 
@@ -357,6 +375,7 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                 if let Some(path) = current_file.take() {
                     let _ = fs::remove_file(path);
                 }
+                set_playback_telemetry(&playback_state, None);
                 let _ = app.emit("player-track-ended", ());
                 continue;
             }
@@ -367,6 +386,8 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                 if position > last_position {
                     last_position = position;
                     last_progress_at = now;
+                    has_progress = true;
+                    recovery_started_at = None;
                 }
 
                 if !paused
@@ -389,6 +410,7 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
             }
 
             if should_recover && now >= next_recovery_at {
+                recovery_started_at.get_or_insert(now);
                 next_recovery_at = now + Duration::from_secs(5);
                 if let Some(player) = sink.take() {
                     player.stop();
@@ -409,6 +431,7 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                         current_duration = duration;
                         sink = Some(player);
                         last_progress_at = Instant::now();
+                        has_progress = false;
                         next_recovery_at = Instant::now() + Duration::from_secs(5);
                         let _ = app.emit("player-playback-recovered", ());
                     }
@@ -430,6 +453,15 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                 }
             }
 
+            let status = desktop_playback_status(
+                active,
+                paused,
+                has_progress,
+                now.duration_since(last_progress_at),
+                recovery_started_at.map(|started| now.duration_since(started)),
+            );
+            set_playback_telemetry(&playback_state, status);
+
             if now >= next_progress_at {
                 next_progress_at = now + Duration::from_millis(500);
                 let position = sink.as_ref().map(Player::get_pos).unwrap_or(last_position);
@@ -450,8 +482,46 @@ fn spawn_audio_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
 
     #[cfg(target_os = "android")]
     {
-        let _ = app;
+        let _ = (app, playback_state);
         drop(receiver);
+    }
+}
+
+fn desktop_playback_status(
+    active: bool,
+    paused: bool,
+    has_progress: bool,
+    since_progress: Duration,
+    recovery_for: Option<Duration>,
+) -> Option<&'static str> {
+    const RECENT_PROGRESS: Duration = Duration::from_secs(15);
+    const MAX_RECOVERY: Duration = Duration::from_secs(60);
+
+    if !active {
+        return None;
+    }
+    if paused {
+        return Some("paused");
+    }
+    if has_progress && since_progress < RECENT_PROGRESS {
+        return Some("playing");
+    }
+    if recovery_for.is_some_and(|duration| duration >= MAX_RECOVERY) {
+        return Some("stalled");
+    }
+    if recovery_for.is_some() || since_progress < RECENT_PROGRESS {
+        return Some("recovering");
+    }
+    Some("stalled")
+}
+
+fn set_playback_telemetry(
+    sender: &tokio::sync::watch::Sender<Option<String>>,
+    status: Option<&str>,
+) {
+    let value = status.map(str::to_string);
+    if *sender.borrow() != value {
+        sender.send_replace(value);
     }
 }
 
@@ -536,59 +606,108 @@ fn stop_heartbeat(state: &AppState) {
 }
 
 fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
-    // Track transitions share the session timer, even for short ads.
-    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "android")]
     {
-        let Ok(mut slot) = state.heartbeat_stop.lock() else { return };
-        if slot.as_ref().is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
-            return;
-        }
-        *slot = Some(stop.clone());
+        let _ = (state, session, app);
+        return;
     }
-    let volume_revision = state.volume_revision.clone();
 
-    tauri::async_runtime::spawn(async move {
-        let Ok(url) = service_endpoint(&session.base_url, "api/player/heartbeat/") else {
-            return;
-        };
-        let Ok(volume_url) = service_endpoint(&session.base_url, "api/player/volume/") else {
-            return;
-        };
-        let period = Duration::from_secs(30);
-        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut session_conflict_reported = false;
-        loop {
-            ticks.tick().await;
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            match session
-                .client
-                .post(url.clone())
-                .header("X-CSRFToken", &session.csrf_token)
-                .header("Origin", session.base_url.origin().ascii_serialization())
-                .send()
-                .await
+    #[cfg(not(target_os = "android"))]
+    {
+        // Track transitions share the session timer, even for short ads.
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let Ok(mut slot) = state.heartbeat_stop.lock() else {
+                return;
+            };
+            if slot
+                .as_ref()
+                .is_some_and(|flag| !flag.load(Ordering::Relaxed))
             {
-                Ok(response) if response.status().is_success() => {
-                    session_conflict_reported = false;
-                    let _ = app.emit("player-heartbeat-recovered", ());
-                    if let Ok(response) = session.client.get(volume_url.clone()).send().await {
-                        if response.status().is_success() {
-                            if let Ok(settings) = response.json::<PlayerVolumeSettings>().await {
-                                let previous = volume_revision
-                                    .swap(settings.volume_revision, Ordering::Relaxed);
-                                if previous != settings.volume_revision {
-                                    let _ = app.emit("player-volume-updated", settings);
+                return;
+            }
+            *slot = Some(stop.clone());
+        }
+        let volume_revision = state.volume_revision.clone();
+        let mut playback = state.playback_state.subscribe();
+
+        tauri::async_runtime::spawn(async move {
+            let Ok(url) = service_endpoint(&session.base_url, "api/player/heartbeat/") else {
+                return;
+            };
+            let Ok(volume_url) = service_endpoint(&session.base_url, "api/player/volume/") else {
+                return;
+            };
+            let period = Duration::from_secs(30);
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut session_conflict_reported = false;
+            let mut should_send = true;
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !should_send {
+                    tokio::select! {
+                        _ = ticks.tick() => should_send = true,
+                        changed = playback.changed() => {
+                            if changed.is_err() { break; }
+                            should_send = true;
+                        }
+                    }
+                    continue;
+                }
+                should_send = false;
+
+                let body = match (*playback.borrow_and_update()).clone() {
+                    Some(status) => serde_json::json!({ "playback": status }),
+                    None => serde_json::json!({}),
+                };
+                match session
+                    .client
+                    .post(url.clone())
+                    .header("X-CSRFToken", &session.csrf_token)
+                    .header("Origin", session.base_url.origin().ascii_serialization())
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(response) if response.status().is_success() => {
+                        session_conflict_reported = false;
+                        let _ = app.emit("player-heartbeat-recovered", ());
+                        if let Ok(response) = session.client.get(volume_url.clone()).send().await {
+                            if response.status().is_success() {
+                                if let Ok(settings) = response.json::<PlayerVolumeSettings>().await
+                                {
+                                    let previous = volume_revision
+                                        .swap(settings.volume_revision, Ordering::Relaxed);
+                                    if previous != settings.volume_revision {
+                                        let _ = app.emit("player-volume-updated", settings);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                Ok(response) if response.status().as_u16() == 409 => {
-                    if !session_conflict_reported {
-                        session_conflict_reported = true;
+                    Ok(response) if response.status().as_u16() == 409 => {
+                        if !session_conflict_reported {
+                            session_conflict_reported = true;
+                            let status = response.status().as_u16();
+                            let _ = app.emit(
+                                "player-issue",
+                                serde_json::json!({ "kind": "session", "status": status }),
+                            );
+                            let message = response_error(response).await;
+                            let _ = app.emit(
+                                "player-session-error",
+                                serde_json::json!({ "status": status, "message": message }),
+                            );
+                        }
+                    }
+                    Ok(response)
+                        if response.status().as_u16() == 401
+                            || response.status().as_u16() == 403 =>
+                    {
+                        stop.store(true, Ordering::Relaxed);
                         let status = response.status().as_u16();
                         let _ = app.emit(
                             "player-issue",
@@ -599,37 +718,24 @@ fn start_heartbeat(state: &AppState, session: PlayerSession, app: AppHandle) {
                             "player-session-error",
                             serde_json::json!({ "status": status, "message": message }),
                         );
+                        break;
+                    }
+                    Ok(response) => {
+                        let _ = app.emit(
+                            "player-issue",
+                            serde_json::json!({
+                                "kind": "heartbeat",
+                                "status": response.status().as_u16(),
+                            }),
+                        );
+                    }
+                    Err(_) => {
+                        let _ = app.emit("player-issue", serde_json::json!({ "kind": "offline" }));
                     }
                 }
-                Ok(response) if response.status().as_u16() == 401 || response.status().as_u16() == 403 => {
-                    stop.store(true, Ordering::Relaxed);
-                    let status = response.status().as_u16();
-                    let _ = app.emit(
-                        "player-issue",
-                        serde_json::json!({ "kind": "session", "status": status }),
-                    );
-                    let message = response_error(response).await;
-                    let _ = app.emit(
-                        "player-session-error",
-                        serde_json::json!({ "status": status, "message": message }),
-                    );
-                    break;
-                }
-                Ok(response) => {
-                    let _ = app.emit(
-                        "player-issue",
-                        serde_json::json!({
-                            "kind": "heartbeat",
-                            "status": response.status().as_u16(),
-                        }),
-                    );
-                }
-                Err(_) => {
-                    let _ = app.emit("player-issue", serde_json::json!({ "kind": "offline" }));
-                }
             }
-        }
-    });
+        });
+    }
 }
 
 async fn response_error(response: Response) -> String {
@@ -1180,10 +1286,7 @@ async fn complete_current(
 }
 
 #[tauri::command]
-async fn resume_player_heartbeat(
-    state: State<'_, AppState>,
-    app: AppHandle,
-) -> Result<(), String> {
+async fn resume_player_heartbeat(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
     let session = state
         .session
         .lock()
@@ -1235,7 +1338,9 @@ async fn skip_current(
 }
 
 fn audio_track_id(audio_url: &str, base_url: &Url) -> Option<i64> {
-    let url = Url::parse(audio_url).or_else(|_| base_url.join(audio_url)).ok()?;
+    let url = Url::parse(audio_url)
+        .or_else(|_| base_url.join(audio_url))
+        .ok()?;
     let mut parts = url.path_segments()?;
     if parts.next()? != "audio" {
         return None;
@@ -1308,8 +1413,8 @@ async fn preload_next_track(
         .get("audio")
         .and_then(serde_json::Value::as_str)
         .ok_or("В ответе предзагрузки отсутствует аудио.")?;
-    let track_id = audio_track_id(key, &session.base_url)
-        .ok_or("Некорректный ключ предзагрузки.")?;
+    let track_id =
+        audio_track_id(key, &session.base_url).ok_or("Некорректный ключ предзагрузки.")?;
     if audio_track_id(audio, &session.base_url) != Some(track_id) {
         return Err("Ключ предзагрузки не совпадает с аудио.".into());
     }
@@ -1666,4 +1771,66 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Cityshake Player");
+}
+
+#[cfg(test)]
+mod playback_telemetry_tests {
+    use super::desktop_playback_status;
+    use std::time::Duration;
+
+    #[test]
+    fn reports_only_recent_audio_progress_as_playing() {
+        assert_eq!(
+            desktop_playback_status(true, false, true, Duration::from_secs(14), None),
+            Some("playing")
+        );
+        assert_eq!(
+            desktop_playback_status(true, false, false, Duration::from_secs(4), None),
+            Some("recovering")
+        );
+    }
+
+    #[test]
+    fn reports_explicit_pause_even_when_progress_is_old() {
+        assert_eq!(
+            desktop_playback_status(true, true, true, Duration::from_secs(90), None),
+            Some("paused")
+        );
+    }
+
+    #[test]
+    fn stalled_without_recovery_or_after_long_recovery() {
+        assert_eq!(
+            desktop_playback_status(true, false, true, Duration::from_secs(15), None),
+            Some("stalled")
+        );
+        assert_eq!(
+            desktop_playback_status(
+                true,
+                false,
+                true,
+                Duration::from_secs(70),
+                Some(Duration::from_secs(59)),
+            ),
+            Some("recovering")
+        );
+        assert_eq!(
+            desktop_playback_status(
+                true,
+                false,
+                true,
+                Duration::from_secs(70),
+                Some(Duration::from_secs(60)),
+            ),
+            Some("stalled")
+        );
+    }
+
+    #[test]
+    fn no_active_track_has_no_playback_telemetry() {
+        assert_eq!(
+            desktop_playback_status(false, false, false, Duration::ZERO, None),
+            None
+        );
+    }
 }
