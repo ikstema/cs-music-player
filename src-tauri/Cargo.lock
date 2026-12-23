@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "cityshake-player"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "keyring",
  "reqwest 0.12.28",

@@ -329,8 +329,9 @@ fn spawn_audio_worker(
                     }
                 }
                 Ok(AudioCommand::SetVolume(volume)) => {
+                    current_volume = volume.clamp(0.0, 1.0);
                     if let Some(sink) = sink.as_ref() {
-                        sink.set_volume(volume.clamp(0.0, 1.0));
+                        sink.set_volume(current_volume);
                     }
                 }
                 Ok(AudioCommand::Stop) => {
@@ -398,7 +399,8 @@ fn spawn_audio_worker(
                 }
             }
 
-            if now >= next_device_check_at {
+            // Reopening the output starts playback. Defer device changes until resume.
+            if !paused && now >= next_device_check_at {
                 next_device_check_at = now + Duration::from_secs(2);
                 if let (Some(current), Some(default)) =
                     (output_device_name.as_ref(), default_output_device_name())
@@ -549,8 +551,8 @@ fn open_desktop_audio(
     }
 
     let player = Player::connect_new(output.mixer());
-    player.append(decoder);
     player.set_volume(volume.clamp(0.0, 1.0));
+    player.append(decoder);
     player.play();
     Ok((output, player, duration))
 }

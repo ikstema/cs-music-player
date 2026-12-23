@@ -234,6 +234,7 @@ object NativeAudioRuntime {
                         lastStallPlaybackId = currentPlaybackId
                     } else if (now - lastProgressAtMs >= 10_000L) {
                         if (recoveryStartedAtMs == null) recoveryStartedAtMs = now
+                        hasAudioProgress = false
                         if (lastStallPlaybackId != currentPlaybackId) {
                             lastStallPlaybackId = currentPlaybackId
                             stallRecoveryAttempts = 0
@@ -742,7 +743,7 @@ object NativeAudioRuntime {
     private fun heartbeatPlaybackStateLocked(snapshot: NativeAudioState): String? {
         if (snapshot.playbackId.isNullOrBlank() || snapshot.status == "ended") return null
         if (snapshot.status == "paused") return "paused"
-        if (snapshot.status == "error" || stallRecoveryAttempts >= 2) return "stalled"
+        if (snapshot.status == "error") return "stalled"
 
         val now = SystemClock.elapsedRealtime()
         val sinceProgress = now - lastProgressAtMs
@@ -1117,6 +1118,8 @@ object NativeAudioRuntime {
                 stallRecoveryAttempts = 0
                 lastProgressPositionMs = 0L
                 lastProgressAtMs = SystemClock.elapsedRealtime()
+                hasAudioProgress = false
+                recoveryStartedAtMs = null
                 appContext?.let(::clearProgressCheckpointLocked)
                 exoPlayer.setMediaItem(buildMediaItem(Uri.fromFile(file).toString(), item.title, item.artist, item.coverUrl))
                 exoPlayer.volume = volume.toFloat()
